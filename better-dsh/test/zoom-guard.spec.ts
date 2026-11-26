@@ -8,7 +8,7 @@ import {
   mergeViewportTokens,
   shouldApplyZoomGuard,
 } from '../src/mobile/zoom-guard.ts'
-import { buildMobileScript, buildTrustScript, type MobileConfig } from '../src/web-trust.ts'
+import { buildMobileScript, type MobileConfig } from '../src/mobile/boot-script.ts'
 import { Config as MobileRowConfig } from '../src/mobile/plugin.ts'
 
 // ---------------------------------------------------------------------------
@@ -475,10 +475,7 @@ describe('boot script evaluation (iOS × viewport × config matrix)', () => {
     expect(text).not.toContain('var ZI=')
   })
 
-  it('coexists with the authorities row: two pushed scripts, one page, both legs live', () => {
-    // Component split (spec docs/specs/plugins-page-components/spec.md): the
-    // authorities leg and the mobile leg arrive as TWO index-inject rows.
-    // Run both into one stub page in push order — the real page's composition.
+  it('boots mobile behavior independently without a transport ownership verdict', () => {
     const doc = page = new StubDocument()
     const narrowBox = { value: true }
     const window: Record<string, unknown> = {
@@ -487,14 +484,14 @@ describe('boot script evaluation (iOS × viewport × config matrix)', () => {
         : { matches: narrowBox.value }),
       addEventListener: () => {},
     }
-    const scripts = [buildTrustScript(['test.example']), buildMobileScript({})]
+    const scripts = [buildMobileScript({})]
     for (const text of scripts) {
       // eslint-disable-next-line no-new-func
       new Function('window', 'location', 'document', 'navigator', 'MutationObserver', text!)(
         window, { hostname: 'test.example' }, doc, { userAgent: IPHONE_UA, maxTouchPoints: 5 }, StubMutationObserver,
       )
     }
-    expect(window.__DSH_TRANSPORT__).toEqual({ ownsHost: true })
+    expect(window.__DSH_TRANSPORT__).toBeUndefined()
     expect(window.__DASHR_MOBILE__).toEqual({ enabled: true }) // gesture leg revived 2026-11-08
     expect(doc.metas()[0]!.getAttribute('content')).toBe('maximum-scale=1, user-scalable=no')
   })

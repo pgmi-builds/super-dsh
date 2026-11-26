@@ -10,11 +10,8 @@
  *     (`world-web-server.ts`): every route a world plugin declares is
  *     accepted and swallowed, so the tree boots exactly as before while
  *     nothing is ever served (`/hub` is the sole entry, T-C);
- *   - the neutral `webRuntime` values — the ONE leg the disabled `web-runtime`
- *     row used to provide that the DATA plane still reads (the `connection`
- *     row injects it): loopback bind ⇒ no LAN literals, plus the deploy-level
- *     `--trusted-host` extras spawnWorld seeds the tree with (carried here by
- *     `worldMountPatches` in the row config).
+ * Native `web-startup` composes the world's invocation facts; the mount does
+ * not synthesize or shadow startup/runtime services.
  *
  * The RPC channel is NOT the world's: the hub's `/hub` family
  * (`hub-route.ts`) answers `?agent=<key>` traffic in ctx0's auth domain,
@@ -28,7 +25,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import { modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
 import { noteWorldServer, publishWorldFetch, takeHostMount, type WorldFetchHandler } from './world-host.js'
 import { WorldWebServer } from './world-web-server.js'
-import { superdTrustedHosts } from './world-mount.js'
 
 /** Stable Cordis plugin name. */
 export const name = 'superd-world-mount'
@@ -57,13 +53,6 @@ export function apply(ctx: Context, config?: { key?: unknown, ownerId?: unknown 
   const worldWebServer = new WorldWebServer(mount.labelPath)
   noteWorldServer(key, worldWebServer)
   ctx.reflect.provide('webServer', worldWebServer)
-  // The data-plane leg of the disabled `web-runtime` row: the `connection`
-  // row injects `webRuntime` (and reads `ctx.webRuntime.trustedHosts` in its
-  // config). Same neutral shape as before T-D: a loopback-only bind resolves
-  // no LAN literals; the trusted-host extras are the same deploy-level env
-  // list `spawnWorld` feeds this tree as `--trusted-host` arguments (one
-  // derivation: `superdTrustedHosts`).
-  ctx.reflect.provide('webRuntime', { lanAddresses: [], trustedHosts: superdTrustedHosts(process.env.SUPERD_TRUSTED_HOSTS) })
   // The world's `/api` fetch handler (exact Fetch routes + the gateway's RPC
   // interceptor) is published here so the hub's `/hub` family can forward
   // non-envelope GET/HEAD traffic into the world's registered routes; auth

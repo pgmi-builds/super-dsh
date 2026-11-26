@@ -39,7 +39,7 @@
 
 ## G6 验收门
 
-- **要求**：真实 UI 交互验收（browser-bridge 族工具，页面密码解锁，不注 cookie）；通道 = 4999 pack 线 + dev3 目标机实装；per-runtime **create / prompt / resume** 全过。
+- **要求**：真实 UI 交互验收（browser-bridge 族工具，通过原生 DSH Token/QR/设备配对登录，不注 cookie）；通道 = 4999 pack 线 + dev3 目标机实装；per-runtime **create / prompt / resume** 全过。
 - **未达标签名**：以 HTTP wire / boot 存活代替行为验收（2026-11-02 user 裁决：API 级测试对 adapter 验收无意义，最后一公里就是 UI）。
 
 ## 检查点一览（速查）

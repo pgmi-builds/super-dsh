@@ -29,8 +29,10 @@ test('worldMountPatches disables the listener AND the webui rows, keeps modules 
   assert.deepEqual(patches[3], { id: 'client-hmr', disabled: true })
   // The modules row stays PARKED on the never-provided webServer (its
   // activation fails in world trees; wave-2 rig evidence) — not disabled.
-  assert.deepEqual(patches[4], { id: 'modules', inject: ['webServer'] })
-  const insert = patches[5]
+  assert.deepEqual(patches[4], { id: 'authentication-token', disabled: true })
+  assert.equal(patches.some(p => p.id === 'web-startup'), false, 'native webStartup invocation facts remain untouched')
+  assert.deepEqual(patches[5], { id: 'modules', inject: ['webServer'] })
+  const insert = patches[6]
   assert.equal(Array.isArray(insert.insert), true)
   // T-D: the world page-trust row is GONE — its only consumer was the world
   // page. The insert list is exactly mount + hub.
@@ -44,12 +46,12 @@ test('worldMountPatches disables the listener AND the webui rows, keeps modules 
   ])
   // No web-trust row, no fusion row; the tail beyond the insert layer is
   // the wave-1 + wave-2 disable blocks (asserted in their own tests).
-  assert.equal('insert' in patches[5], true)
+  assert.equal('insert' in patches[6], true)
 })
 
 test('wave-1: dead native-agent rows are disabled in every world composition', () => {
   const patches = worldMountPatches('omp')
-  assert.equal(patches.length, 6 + WORLD_WAVE1_DISABLED_ROWS.length + WORLD_WAVE2_DISABLED_ROWS.length)
+  assert.equal(patches.length, 7 + WORLD_WAVE1_DISABLED_ROWS.length + WORLD_WAVE2_DISABLED_ROWS.length)
   const disabled = new Set(patches.filter((p) => 'id' in p && p.disabled === true).map((p) => p.id))
   for (const id of WORLD_WAVE1_DISABLED_ROWS) assert.equal(disabled.has(id), true, id + ' must be disabled')
   // KEEP invariants (spec): adapters inject agents/sessions/llm/agentDefaultModel/settings/agentPresets
@@ -60,7 +62,7 @@ test('wave-1: dead native-agent rows are disabled in every world composition', (
 })
 
 test('worldMountPatches keys the row with the runtime key and rejects malformed keys', () => {
-  assert.equal(worldMountPatches("codex")[5].insert[0].config.key, "codex")
+  assert.equal(worldMountPatches('codex').find(p => 'insert' in p).insert[0].config.key, 'codex')
   assert.throws(() => worldMountPatches(''), /invalid key/)
   assert.throws(() => worldMountPatches('a/b'), /invalid key/)
 })

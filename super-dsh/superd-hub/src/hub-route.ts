@@ -21,15 +21,10 @@
  *  - unknown / not-yet-spawned label → 404 JSON `{error:'unknown-agent',
  *    label}` — silent degradation, never a locked page.
  *
- * The ctx0 gate is the SAME authorize source the world mounts use
- * (`connection.authorizeIndex`, the boolean face whose false path already
- * wrote the answer — 401 or the token→cookie 303); the family then runs the
- * SAME browser-trust fence the sibling `/<label>/api` mounts run
- * (`requestRejection`, the connection's `isTrustedApiRequest` face) before it
- * answers anything — the family is never weaker than the neighbors carrying
- * identical traffic. Forwarding reuses the carrier kernel
- * ({@link forwardApiCall} / {@link worldMuxOf}) unchanged: this module only
- * gates, fences and demuxes.
+ * The real WebServer applies its required-auth policy and the composed source
+ * fence before dispatch. The hub additionally requires a live OWNER Peer before
+ * mapping into a world's owner identity; a non-owner can never be promoted.
+ * Forwarding reuses the carrier kernel; this module only gates and demuxes.
  *
  * Mux lifecycle (review round 1): each accepted upgrade constructs ONE
  * `WorldMuxServer`, which roots a heartbeat interval and a per-connection
@@ -40,7 +35,8 @@
  * does.
  */
 import { forwardApiCall, worldMuxOf, writeJson, type CarrierGatewayFace } from './carrier.js'
-import { stripLabelFromUrl, type RealWebServerFace, type WorldRequest, type WorldResponse } from './world-web-server.js'
+import { stripLabelFromUrl, admitOwnerRequest, type AdmittedPeer, type AdmissionContext, type RealWebServerFace, type WorldRequest, type WorldResponse } from './world-web-server.js'
+import type { ForeignTarget } from './targets.js'
 
 /** The mount prefix the family owns. */
 export const HUB_MOUNT_PATH = '/hub'
@@ -52,22 +48,11 @@ export const HUB_MUX_PATH = '/hub/api/remote.mux'
 export interface HubRouteOptions {
   /** The ctx0 webServer the family registers on. */
   real: RealWebServerFace
-  /**
-   * ctx0's index authorization (the world-mount gate source): false means the
-   * authorizer already answered (401, or the token→cookie 303) and the family
-   * must not touch any gateway.
-   */
-  authorize(req: unknown, res: unknown): boolean
-  /**
-   * ctx0's browser-trust fence — the SAME `isTrustedApiRequest` face the
-   * sibling carrier mounts run: returns an HTTP status to reject with, or
-   * undefined for trusted Host/Origin. Runs after {@link authorize} (auth
-   * first, the carrier's own ordering precedent) and before ANY family
-   * answer, so even the demux 404s never speak to untrusted traffic.
-   */
-  requestRejection?(req: unknown): number | undefined
+  /** Native host context; only legacy carriers need explicit admission. */
+  admissionContext?: AdmissionContext
+  /** Authentication and Host/Origin admission belong to the real WebServer. */
   /** The live target (gateway + owner peer) of a registered label, or undefined (unknown / not yet spawned). */
-  gatewayOf(label: string): { gateway: CarrierGatewayFace, peer?: unknown } | undefined
+  gatewayOf(label: string): { gateway: CarrierGatewayFace } & Pick<ForeignTarget, 'peer' | 'acquirePeer'> | undefined
 }
 
 /** The demux key of one family request; absent or empty means "not foreign-addressed". */
@@ -111,22 +96,6 @@ function rejectUpgrade(socket: unknown, status: number, body: string, contentTyp
   writable.destroy?.()
 }
 
-/**
- * Run the boolean gate against an upgrade: the authorizer's false path writes
- * to a `res` that does not exist on an upgrade, so the answer is captured and
- * replayed on the raw socket verbatim. False means the upgrade was answered.
- */
-function gateUpgrade(options: HubRouteOptions, req: WorldRequest, socket: unknown): boolean {
-  let status = 401
-  let body: string | undefined
-  const admitted = options.authorize(req, {
-    writeHead: (answered: number) => { status = answered },
-    end: (chunk?: unknown) => { if (chunk !== undefined && chunk !== null) body = String(chunk) },
-  })
-  if (admitted) return true
-  rejectUpgrade(socket, status, body ?? '', 'text/plain; charset=utf-8')
-  return false
-}
 
 /** One shared 404 answer shape for family-level demux misses. */
 function answer404(res: WorldResponse, body: Record<string, unknown>): void {
@@ -139,15 +108,13 @@ function answer404(res: WorldResponse, body: Record<string, unknown>): void {
  * @returns the disposer unregistering both routes.
  */
 export function registerHubRoute(options: HubRouteOptions): () => void {
-  const handleRequest = async (req: WorldRequest, res: WorldResponse): Promise<void> => {
-    // ctx0's gate first (world-mount order): false ⇒ already answered.
-    if (!options.authorize(req, res)) return
-    // Then the SAME browser-trust fence the sibling carrier family runs
-    // (the kernel's first statement there): before ANY family answer — the
-    // demux 404s below are for trusted traffic only.
-    const rejection = options.requestRejection?.(req)
-    if (rejection !== undefined) {
-      writeJson(res, rejection, JSON.stringify({ error: rejection === 401 ? 'unauthorized' : 'forbidden' }))
+  const activeUpgrades = new Set<() => void>()
+  const activeRequests = new Set<() => Promise<void>>()
+  const handleRequest = async (req: WorldRequest, res: WorldResponse, admittedPeer?: AdmittedPeer): Promise<void> => {
+    const admission = admitOwnerRequest(options.admissionContext, req, admittedPeer)
+    if ('rejection' in admission) {
+      const rejection = admission.rejection
+      writeJson(res, rejection, JSON.stringify({ error: rejection === 401 ? 'unauthorized' : rejection === 403 ? 'forbidden' : 'unavailable' }))
       return
     }
     const agent = agentOf(req)
@@ -166,16 +133,22 @@ export function registerHubRoute(options: HubRouteOptions): () => void {
     // Consume the family plumbing: the kernel forwards a native-shaped URL
     // (the kernel carries the same fence face as the carrier's own kernel).
     req.url = worldUrlOf(req.url)
-    await forwardApiCall({ gateway: target.gateway, peer: target.peer, label: agent, mountPath: HUB_MOUNT_PATH, requestRejection: options.requestRejection }, req, res)
+    const lease = target.acquirePeer?.(admission.peer)
+    const release = async () => {
+      activeRequests.delete(release)
+      await lease?.release()
+    }
+    activeRequests.add(release)
+    try {
+      await forwardApiCall({ gateway: target.gateway, peer: lease?.peer, admissionSignal: admission.peer.signal, label: agent, mountPath: HUB_MOUNT_PATH }, req, res)
+    } finally { await release() }
   }
 
-  const handleUpgrade = (req: WorldRequest, socket: unknown, head: Buffer): void => {
-    if (!gateUpgrade(options, req, socket)) return
-    // Same fence as the sibling carrier's mux: raw 401/403, no ws handover
-    // for untrusted Host/Origin.
-    const rejection = options.requestRejection?.(req)
-    if (rejection !== undefined) {
-      rejectUpgrade(socket, rejection, JSON.stringify({ error: rejection === 401 ? 'unauthorized' : 'forbidden' }), 'application/json')
+  const handleUpgrade = (req: WorldRequest, socket: import('node:stream').Duplex, head: Buffer, admittedPeer?: AdmittedPeer): void => {
+    const admission = admitOwnerRequest(options.admissionContext, req, admittedPeer)
+    if ('rejection' in admission) {
+      const rejection = admission.rejection
+      rejectUpgrade(socket, rejection, JSON.stringify({ error: rejection === 401 ? 'unauthorized' : rejection === 403 ? 'forbidden' : 'unavailable' }), 'application/json')
       return
     }
     const agent = agentOf(req)
@@ -193,18 +166,43 @@ export function registerHubRoute(options: HubRouteOptions): () => void {
     // a heartbeat interval and a per-connection WebSocketServer; on socket
     // close it must be CLOSED (world-mux clears the heartbeat only in close),
     // or every reconnect leaks the timer plus the mux graph forever.
-    const mux = worldMuxOf(target.gateway, target.peer)
-    ;(socket as { once?: (event: string, listener: () => void) => void }).once?.('close', () => {
-      void mux.close().catch(() => undefined)
-    })
-    void mux.handleUpgrade(req, socket, head)
+    const lease = target.acquirePeer?.(admission.peer)
+    const mux = worldMuxOf(target.gateway, lease?.peer)
+    const admissionSignal = admission.peer.signal
+    const destinationSignal = lease?.peer.signal
+    let closed = false
+    const closeMux = () => {
+      if (closed) return
+      closed = true
+      admissionSignal.removeEventListener('abort', revoke)
+      destinationSignal?.removeEventListener('abort', revoke)
+      activeUpgrades.delete(revoke)
+      void mux.close().finally(() => lease?.release()).catch(() => undefined)
+    }
+    const revoke = () => {
+      socket.destroy()
+      closeMux()
+    }
+    activeUpgrades.add(revoke)
+    socket.once('close', closeMux)
+    admissionSignal.addEventListener('abort', revoke, { once: true })
+    destinationSignal?.addEventListener('abort', revoke, { once: true })
+    // Revocation can race admission and handler dispatch. Never leave an old
+    // owner's socket speaking through the independently live world Peer.
+    if (admissionSignal.aborted || destinationSignal?.aborted) {
+      revoke()
+      return
+    }
+    void mux.handleUpgrade(req, socket, head).catch(revoke)
   }
 
   const disposers: Array<() => void> = [
-    options.real.register({ kind: 'prefix', path: HUB_MOUNT_PATH, handler: handleRequest as never }),
-    options.real.registerUpgrade({ path: HUB_MUX_PATH, handler: handleUpgrade as never }),
+    options.real.register({ kind: 'prefix', path: HUB_MOUNT_PATH, auth: 'required', handler: handleRequest }),
+    options.real.registerUpgrade({ path: HUB_MUX_PATH, auth: 'required', handler: handleUpgrade }),
   ]
   return () => {
+    for (const revoke of activeUpgrades) revoke()
+    for (const release of activeRequests) void release().catch(() => undefined)
     for (const dispose of disposers.splice(0).reverse()) {
       try {
         dispose()

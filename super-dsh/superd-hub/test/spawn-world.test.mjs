@@ -12,10 +12,11 @@
 // deleted in the 2026-09-26 sweep; nothing here misses it.)
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnWorld } from '../dist/index.js'
 import { boot } from '@deepseek-ai/dsh-app-boot'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 
 // Repo-line contract: the anchor is the checkout build (consumers derive it ambiently).
 process.env.SUPERD_DSH_ANCHOR ??= new URL('../../../upstream/deepseek-harness/apps/cli/package.json', import.meta.url).pathname
@@ -58,7 +59,7 @@ host.provide('profileContext', {
   cwd: process.cwd(),
   home: HOME,
   startedBundles: hostProfile.layers.map((l) => l.packageName),
-  overlays: hostProfile.patches,
+  overlayPaths: [],
 })
 // minimal cordis.yml for ctx0
 mkdirSync(join(HOME, 'profiles', 'ctx0-min'), { recursive: true })
@@ -91,15 +92,31 @@ test('spawnWorld: farm-less profile publishes the host table with no ENOENT nois
   assert.deepEqual(noise, [], `unexpected publish-failure noise:\n${noise.join('\n')}`)
 })
 
-test('spawnWorld: dsh-base sibling root, full service face, no web surface', async () => {
+test('spawnWorld: dsh-base sibling root, full service face, no web surface', async (t) => {
   const ctx0 = await boot('superd-test-ctx0', join(HOME, 'profiles', 'ctx0-min', 'cordis.yml'), [])
+  t.after(() => ctx0.fiber.dispose())
   const ctxW = await spawnWorld({
     appName: 'superd-test-world',
     profileName: PROFILE,
     installAnchor: ANCHOR,
     home: HOME,
     host,
+    extraPatches: [{ insert: [{
+      id: 'unloaded-expression-fixture',
+      name: 'not-an-installed-plugin',
+      disabled: true,
+      config: { expression: { __jsExpr: "'deferred-expression'" } },
+    }] }],
   })
+  t.after(() => ctxW.fiber.dispose())
+  assert.deepEqual(ctxW.get('profileContext').overlayPaths, [])
+  assert.deepEqual(ctxW.get('profileContext').overlays, [], 'legacy native overlay input is also already materialized')
+  const yaml = readFileSync(join(profileDir, 'cordis.yml'), 'utf8')
+  const fixture = parseEntryYaml(yaml).find(row => row.id === 'unloaded-expression-fixture')
+  assert.equal(fixture.disabled, true)
+  assert.deepEqual(fixture.config.expression, { __jsExpr: "'deferred-expression'" })
+  assert.match(yaml, /!!js/)
+  assert.doesNotMatch(yaml, /[&*]ref_/)
   assert.notEqual(ctx0, ctxW)
   for (const name of ['llm', 'sessions', 'agents', 'sessionQuery', 'typert']) {
     assert.notEqual(ctxW.get(name), undefined, `${name} present`)
@@ -107,6 +124,4 @@ test('spawnWorld: dsh-base sibling root, full service face, no web surface', asy
   for (const name of ['webServer', 'sessionController', 'frontendStatic']) {
     assert.equal(ctxW.get(name), undefined, `${name} absent (dsh-base has none)`)
   }
-  await ctxW.fiber.dispose()
-  await ctx0.fiber.dispose()
 })

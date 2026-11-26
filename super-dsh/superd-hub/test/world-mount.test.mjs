@@ -114,8 +114,8 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
   await waitFor(() => ctxW.get('connection') !== undefined)
   assert.notEqual(ctxW.get('connection'), undefined, 'the world connection (data plane) is live')
   assert.notEqual(ctxW.get('typertGateway'), undefined, 'the world gateway is live')
-  const webRuntime = ctxW.get('webRuntime')
-  assert.deepEqual(webRuntime, { lanAddresses: [], trustedHosts: [] }, 'neutral webRuntime facts (loopback bind ⇒ no LAN literals)')
+  assert.equal(ctxW.get('webRuntime'), undefined, 'no obsolete runtime synthesis')
+  assert.notEqual(ctxW.get('webStartup'), undefined, 'native startup facts remain composed')
 
   // T-D COMPOSITION: the FINAL row list spawnWorld wrote carries the webui
   // rows disabled and no page-trust row — the world tree has no web surface.

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import { createWorldPeers } from './world-peers.js'
 import { registerAgent, unregisterAgent, setReady } from './roster.js'
 import { getTarget, registerForeignTarget, unregisterForeignTarget, type ForeignTarget, type GatewayFace } from './targets.js'
 import { registerHostMount } from './world-host.js'
@@ -8,11 +10,7 @@ interface WorldOwner {
   effect(callback: () => () => Promise<void>, label?: string): unknown
 }
 
-interface OwnedWorld {
-  get(name: string): unknown
-  effect(callback: () => () => void, label?: string): unknown
-  fiber: { dispose(): Promise<void> }
-}
+type OwnedWorld = Pick<Context, 'get' | 'effect' | 'fiber'>
 
 /**
  * One row owns its roster membership, mount, target and sibling world. Install
@@ -62,7 +60,10 @@ export function ownWorld<T extends OwnedWorld>(
         if (target && getTarget(key) === target) unregisterForeignTarget(key)
         setReady(key, false)
       }, `superd.world.${key}: availability`)
-      target = { key, gateway: world.get('typertGateway') as GatewayFace, peer: (world.get('connection') as { browserPeer?: unknown } | undefined)?.browserPeer }
+      const connection = world.get('connection')
+      const peers = connection === undefined ? undefined : createWorldPeers(connection)
+      world.effect(() => () => peers?.dispose(), `superd.world.${key}: caller Peers`)
+      target = { key, gateway: world.get('typertGateway') as GatewayFace, peer: connection?.browserPeer, acquirePeer: peers?.acquire }
       registerForeignTarget(target)
       setReady(key, true)
       return world

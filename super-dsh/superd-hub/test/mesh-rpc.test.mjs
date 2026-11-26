@@ -288,16 +288,19 @@ test('POST {op:"tokenUrl"}：坏 origin / 无 face → 400，错误不回显 tok
     // 老宿主：connection face 无 authenticatedUrl → 明确 400
     const noFace = await handleMeshMachines(req('POST', { op: 'tokenUrl', origin: 'https://x.app' }), { home: h })
     assert.equal(noFace.status, 400)
-    assert.match((await noFace.json()).error, /authenticatedUrl/)
+    assert.match((await noFace.json()).error, /native launch-token entry/)
   } finally { rmSync(h, { recursive: true, force: true }) }
 })
 
-test('registerMeshRpc：connection face 的 authenticatedUrl 接进 tokenUrl op（绑定 receiver——真实现读 this 上的进程 token）', async () => {
+test('registerMeshRpc collects native token URLs through public entry event', async () => {
   const h = home()
   try {
     const ctx = fakeCtx()
-    ctx.connection.launchToken = 'MINTED'
-    ctx.connection.authenticatedUrl = function (base) { return `${base}/?token=${this.launchToken}` }
+    ctx.get = () => 'server'
+    ctx.emit = (subject, event, origin, entries) => {
+      assert.equal(event, 'webserver/entry-url')
+      entries.push({label:'dsh web', url: `${origin}/?token=MINTED`, open:true})
+    }
     registerMeshRpc(ctx, { home: h })
     const route = ctx.routes[0]
     const res = await route.fetch(new Request(`http://x${MESH_API_BASE}`, {

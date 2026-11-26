@@ -30,6 +30,7 @@ import type {
   InboxTarget,
   Model,
   ModelSelection,
+  assembleContextFor,
 } from "@deepseek-ai/dsh-agent";
 import { agentEvents, type AgentEventDispatch } from "@deepseek-ai/dsh-agent";
 import { Inbox } from "./inbox.js";
@@ -316,7 +317,7 @@ interface AgentDefaultModelSlice {
 
 /** The slice of `ctx.systemPrompt` the selection snapshot needs: run the assemble waterfall. */
 interface SystemPromptSlice {
-  assemble(context?: { agent?: unknown; scope?: unknown; signal?: AbortSignal }): Promise<unknown>;
+  assemble(context: ReturnType<typeof assembleContextFor> & { agent: Agent }): Promise<unknown>;
 }
 
 export class OmpAgent implements Agent {
@@ -724,7 +725,8 @@ export class OmpAgent implements Agent {
     const systemPrompt = this.ctx.get("systemPrompt") as SystemPromptSlice | undefined;
     if (systemPrompt !== undefined) {
       try {
-        await systemPrompt.assemble({ agent: this, scope: this });
+        // Match the native context without runtime-importing a helper absent on older hosts.
+        await systemPrompt.assemble({ agent: this, session: this.session, scope: this });
       } catch (error) {
         trace(`model selection assemble failed: ${String(error)}`);
       }

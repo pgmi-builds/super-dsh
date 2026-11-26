@@ -74,7 +74,7 @@ export interface WorldFetchHandler {
   /** Resolve body handling for one request before any bytes are read. */
   requestBodyMode(request: { readonly method: string; readonly url: URL }): 'buffered' | 'streaming'
   /** Dispatch one already-authenticated request to its route owner. */
-  fetch(request: Request): Promise<Response>
+  fetch(request: Request, peer?: unknown): Promise<Response>
 }
 
 const worldFetchHandlers = new Map<string, WorldFetchHandler>()

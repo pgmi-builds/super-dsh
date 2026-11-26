@@ -25,6 +25,7 @@ import { registerHostMount } from '../dist/world-host.js'
 import { handleMeshMachines, MESH_API_BASE } from '../dist/mesh-rpc.js'
 import { registerHubRoute } from '../dist/hub-route.js'
 import { upsertRemote } from '../dist/machines.js'
+import { nativeServer } from './native-server.mjs'
 
 const home = () => mkdtempSync(join(tmpdir(), 'superd-mesh-federate-'))
 
@@ -358,26 +359,23 @@ test('双 demux：本地 label 与 a6 各命中正确 gateway；a6 经 wire 打�
   const stop = startMeshFederation({ home: h })
   const local = fakeGateway('local')
   registerForeignTarget({ key: 'codex', gateway: local })
-  const real = fakeReal()
-  const disposeRoute = registerHubRoute({ real, authorize: () => true, gatewayOf: (label) => { const g = demux(label); return g === undefined ? undefined : { gateway: g } } })
+  const real = await nativeServer(server => registerHubRoute({ real: server, gatewayOf: (label) => { const g = demux(label); return g === undefined ? undefined : { gateway: g } } }))
   try {
     await pairMachine(h, { name: 'dev3', tokenUrl: `${hub.origin}/?token=boot-tok` })
     // 本地 label 别名 → 本地 world gateway；未注册 → undefined（不碰 wire）
     assert.equal(demux('codex'), local)
     assert.equal(demux('ghost'), undefined)
     // a6 → 联邦 gateway（wiring memo），经 /hub family 真 POST 打到 fixture 的 /hub/api?agent=codex
-    const resA6 = fakeRes()
-    await real.routes.get('prefix:/hub').handler(envelopeReq('/hub/api/session.list?agent=q7m2xp'), resA6)
+    const resA6 = await fetch(real.origin + '/hub/api/session.list?agent=q7m2xp', { method: 'POST', headers: { cookie: real.cookie }, body: JSON.stringify({ type: 'client-request', rpcId: 'a6', method: 'session.list', payload: {} }) })
     assert.equal(resA6.status, 200)
-    assert.deepEqual(JSON.parse(resA6.body).result, { ok: true, value: 'wire:codex' }, 'a6 demux 经 wire 命中远端 RUNTIME key')
+    assert.deepEqual((await resA6.json()).result, { ok: true, value: 'wire:codex' }, 'a6 demux 经 wire 命中远端 RUNTIME key')
 
-    const resLabel = fakeRes()
-    await real.routes.get('prefix:/hub').handler(envelopeReq('/hub/api/session.list?agent=codex'), resLabel)
+    const resLabel = await fetch(real.origin + '/hub/api/session.list?agent=codex', { method: 'POST', headers: { cookie: real.cookie }, body: JSON.stringify({ type: 'client-request', rpcId: 'label', method: 'session.list', payload: {} }) })
     assert.equal(resLabel.status, 200)
-    assert.deepEqual(JSON.parse(resLabel.body).result, { ok: true, value: 'local' })
+    assert.deepEqual((await resLabel.json()).result, { ok: true, value: 'local' })
     assert.deepEqual(local.calls.map((c) => c.endpoint), ['session.list'])
   } finally {
-    disposeRoute()
+    await real.close()
     stop()
     sweep()
     unregisterForeignTarget('codex')

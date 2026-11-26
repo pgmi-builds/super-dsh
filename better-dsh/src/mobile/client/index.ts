@@ -124,7 +124,7 @@ function closeRightPanel(): void {
   document.querySelector<HTMLButtonElement>('[data-sidebar-right-toggle]')?.click()
 }
 
-/** Page global left by the host half's boot script (see `src/web-trust.ts`). */
+/** Page global left by the host boot script (see `src/mobile/boot-script.ts`). */
 interface DashrMobileGlobal {
   __DASHR_MOBILE__?: MobilePageConfig
 }

@@ -143,13 +143,10 @@ test('ctx0 index composes the hub client half (probe-① follow-up)', async () =
     )?.[1]
     assert.equal(burned, 'super-dsh', 'the served client bundle registers under the graph row id')
 
-    // The acceptance face: the index the browser actually receives.
-    const port = ctx.webServer.port
-    const authed = ctx.connection.authenticatedUrl(`http://127.0.0.1:${port}/`)
-    const r0 = await fetch(authed, { redirect: 'manual' })
-    const cookie = (r0.headers.get('set-cookie') ?? '').split(';')[0]
-    assert.ok(cookie.length > 0, 'ctx0 auth cookie minted')
-    const index = await fetch(`http://127.0.0.1:${port}/`, { headers: { cookie } })
+    // HTML composition only: read the native resource as an explicitly scoped
+    // owner Peer. This is not proof of browser cookie/token authentication.
+    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    const index = await ctx.webServer.readResource(new Request(ctx.webServer.getOrigin() + '/'), peer)
     assert.equal(index.status, 200)
     const graph = bootGraphOf(await index.text())
     assert.ok(

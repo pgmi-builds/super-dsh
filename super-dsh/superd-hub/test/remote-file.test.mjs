@@ -5,6 +5,7 @@ import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { nativeServer } from './native-server.mjs'
 
 // Observe only this fixture's actual worker/root; other files may transfer concurrently.
 async function ownedWorker(path) {
@@ -27,28 +28,26 @@ test('independent Hub binary WS lane transfers >single frame and authenticates b
   const mod = await import('../dist/remote-file-rpc.js').catch(()=>({}))
   assert.equal(typeof mod.registerRemoteFileRpc,'function','binary receiving lane is present')
   const home=await mkdtemp(join(tmpdir(),'hub-file-'))
-  const http=createServer();let handler
-  const off=await mod.registerRemoteFileRpc({registerUpgrade: r=>{handler=r.handler;return ()=>{handler=undefined}}},{authorize:req=>req.headers.cookie==='paired=yes',requestRejection:req=>req.headers.origin==='https://blocked'?403:undefined})
-  http.on('upgrade',(req,socket,head)=>handler?.(req,socket,head));await new Promise(r=>http.listen(0,'127.0.0.1',r))
-  t.after(async()=>{await off();await new Promise(r=>http.close(r));await rm(home,{recursive:true,force:true})})
-  const endpoint=mod.createRemoteFileEndpoint(()=>({origin:`http://127.0.0.1:${http.address().port}`,cookie:'paired=yes'}))
+  const server = await nativeServer(s => mod.registerRemoteFileRpc(s, {}), { cookie: 'paired=yes' })
+  t.after(async()=>{await server.close();await rm(home,{recursive:true,force:true})})
+  const endpoint=mod.createRemoteFileEndpoint(()=>({origin:server.origin,cookie:'paired=yes'}))
   const src=join(home,'source'),dst=join(home,'dest'),bytes=randomBytes(400_000),signal=new AbortController().signal
   bytes[0]=0;bytes[1]=255;await writeFile(src,bytes)
   await endpoint.importTree(dst,await endpoint.exportTree(src,signal),{mkdir:true,signal})
   assert.deepEqual(await readFile(dst),bytes)
   assert.deepEqual(await endpoint.digest(dst,signal),await endpoint.digest(src,signal))
-  const denied=mod.createRemoteFileEndpoint(()=>({origin:`http://127.0.0.1:${http.address().port}`,cookie:'wrong'}))
+  const denied=mod.createRemoteFileEndpoint(()=>({origin:server.origin,cookie:'wrong'}))
   await assert.rejects(denied.digest(src,signal),/401|unauthorized|unavailable/i)
 })
 
 test('binary import cancellation, disconnect, malformed carrier and Origin denial clean receiving operations', async t=>{
   const mod=await import('../dist/remote-file-rpc.js'),{PassThrough,Readable}=await import('node:stream'),{createRequire}=await import('node:module')
   const {WebSocket}=createRequire(import.meta.url)('ws')
-  const home=await mkdtemp(join(tmpdir(),'hub-file-negative-')),http=createServer();let handler
-  const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{authorize:req=>req.headers.cookie==='paired=yes',requestRejection:req=>req.headers.origin==='https://blocked'?403:undefined})
-  http.on('upgrade',(req,socket,head)=>handler?.(req,socket,head));await new Promise(r=>http.listen(0,'127.0.0.1',r))
-  t.after(async()=>{await off();await new Promise(r=>http.close(r));await rm(home,{recursive:true,force:true})})
-  const origin=`http://127.0.0.1:${http.address().port}`,e=mod.createRemoteFileEndpoint(()=>({origin,cookie:'paired=yes'})),dst=join(home,'never-written')
+  const home=await mkdtemp(join(tmpdir(),'hub-file-negative-'))
+  let off
+  const server=await nativeServer(async s=>{off=await mod.registerRemoteFileRpc(s,{});return off},{cookie:'paired=yes'})
+  t.after(async()=>{await server.close();await rm(home,{recursive:true,force:true})})
+  const origin=server.origin,e=mod.createRemoteFileEndpoint(()=>({origin,cookie:'paired=yes'})),dst=join(home,'never-written')
   const ctrl=new AbortController(),source=new PassThrough()
   const copying=e.importTree(dst,source,{mkdir:true,signal:ctrl.signal}).then(()=>null,error=>error)
   source.write(Buffer.alloc(100))
@@ -82,8 +81,8 @@ test('old peer without binary lane fails explicitly without text fallback',async
 test('stalled import is rejected within its deadline and releases receiving scratch', {timeout:12000},async t=>{
   const mod=await import('../dist/remote-file-rpc.js'),{PassThrough}=await import('node:stream'),{readdir}=await import('node:fs/promises')
   const home=await mkdtemp(join(tmpdir(),'hub-file-stall-')),http=createServer();let handler
-  const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{authorize:()=>true})
-  http.on('upgrade',(req,socket,head)=>handler?.(req,socket,head));await new Promise(r=>http.listen(0,'127.0.0.1',r))
+  const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{})
+  http.on('upgrade',(req,socket,head)=>handler?.(req,socket,head,{principal:{kind:'owner'},signal:new AbortController().signal}));await new Promise(r=>http.listen(0,'127.0.0.1',r))
   t.after(async()=>{await off();await new Promise(r=>http.close(r));await rm(home,{recursive:true,force:true})})
   const e=mod.createRemoteFileEndpoint(()=>({origin:`http://127.0.0.1:${http.address().port}`,cookie:''})),source=new PassThrough(),start=Date.now()
   const path=join(home,'dest'),copy=e.importTree(path,source,{mkdir:true,signal:new AbortController().signal});void copy.catch(()=>{})
@@ -113,8 +112,8 @@ for(const fault of ['drop-controls','lost-renewal'])test(`partitioned task contr
  const mod=await import('../dist/remote-file-rpc.js'),{PassThrough}=await import('node:stream'),{readdir}=await import('node:fs/promises'),{createRequire}=await import('node:module')
  const {WebSocket,WebSocketServer}=createRequire(import.meta.url)('ws')
  const home=await mkdtemp(join(tmpdir(),'hub-partition-')),receiver=createServer(),proxy=createServer();let handler,drop=false,pongs=0
- const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{authorize:()=>true})
- receiver.on('upgrade',(req,sock,head)=>handler?.(req,sock,head));await new Promise(r=>receiver.listen(0,'127.0.0.1',r))
+ const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{})
+ receiver.on('upgrade',(req,sock,head)=>handler?.(req,sock,head,{principal:{kind:'owner'},signal:new AbortController().signal}));await new Promise(r=>receiver.listen(0,'127.0.0.1',r))
  let leaseDroppedResolve;const leaseDropped=new Promise(r=>{leaseDroppedResolve=r})
  const wss=new WebSocketServer({noServer:true}),peers=new Set()
  proxy.on('upgrade',(req,socket,head)=>wss.handleUpgrade(req,socket,head,down=>{
@@ -152,8 +151,8 @@ test('a live renewable lease permits a real digest held beyond six seconds and p
  const home=await mkdtemp(join(tmpdir(),'hub-long-digest-')),path=join(home,'large'),file=await open(path,'w');await file.truncate(256*1024*1024);await file.close()
  const {localFileEndpoint}=await import('../../remote/plugin.js'),expected=await localFileEndpoint().digest(path,new AbortController().signal)
  const http=createServer();let handler,pid
- const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{authorize:()=>true})
- http.on('upgrade',(req,sock,head)=>handler?.(req,sock,head));await new Promise(r=>http.listen(0,'127.0.0.1',r))
+ const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{})
+ http.on('upgrade',(req,sock,head)=>handler?.(req,sock,head,{principal:{kind:'owner'},signal:new AbortController().signal}));await new Promise(r=>http.listen(0,'127.0.0.1',r))
  const ctrl=new AbortController();t.after(async()=>{ctrl.abort();if(pid)try{process.kill(pid,'SIGCONT')}catch{};await off();await new Promise(r=>http.close(r));await rm(home,{recursive:true,force:true})})
  const e=mod.createRemoteFileEndpoint(()=>({origin:`http://127.0.0.1:${http.address().port}`,cookie:''})),pending=e.digest(path,ctrl.signal)
  void pending.catch(()=>{})
@@ -177,8 +176,8 @@ for(const action of ['dispose','cancel'])test(`backpressured receiver (${action}
  const file=await open(path,'w');await file.truncate(32*1024*1024);await file.close()
  const http=createServer();let handler,acks,waitTimer,receiverSocket,receiverClosed=false,workerPid,root
  let closedResolve;const receiverClose=new Promise(r=>{closedResolve=r})
- const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{authorize:()=>true})
- http.on('upgrade',(req,socket,head)=>{receiverSocket=socket;socket.once('close',()=>{receiverClosed=true;closedResolve()});handler?.(req,socket,head)})
+ const off=await mod.registerRemoteFileRpc({registerUpgrade:r=>{handler=r.handler;return()=>{handler=undefined}}},{})
+ http.on('upgrade',(req,socket,head)=>{receiverSocket=socket;socket.once('close',()=>{receiverClosed=true;closedResolve()});handler?.(req,socket,head,{principal:{kind:'owner'},signal:new AbortController().signal})})
  await new Promise(r=>http.listen(0,'127.0.0.1',r))
  const peer=new WebSocket(`ws://127.0.0.1:${http.address().port}${mod.REMOTE_FILE_PATH}`);peer.on('error',()=>{})
  let pausedResolve,pausedOnce=false;const paused=new Promise(r=>{pausedResolve=r})

@@ -12,19 +12,19 @@
  */
 
 import { describe, expect, it, onTestFinished } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { Context } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import { toolCallId } from '../../src/tool-call-id.ts'
-import { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createScope } from '@deepseek-ai/dsh-scope'
+import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { FakeCellRuntime, fakeRuntime, runCell } from '../helpers.ts'
+import { FakeCellRuntime, fakeRuntime, runCell, setupNativeHost } from '../helpers.ts'
 import Presentation, { MASKED_TOOL_NAMES } from '../../src/index.ts'
 import { getCapturedTools } from '../../src/native-capture.ts'
 import UrlSchemes, { inject as urlSchemaInject } from '../../src/url-schemes/index.ts'
@@ -40,7 +40,7 @@ interface Surface {
   /** An unrelated agent with NO presentation row (the neighbor scope). */
   neighbor: Agent
   /** Fire the production-shaped session-start dispatch for the agent. */
-  startSession: () => void
+  startSession: () => Promise<void>
 }
 
 /**
@@ -48,16 +48,18 @@ interface Surface {
  * real ToolRuntime (global layer), a fake cell runtime, the six host-plane
  * services the url-schemes row injects (mount-time closures only here — no
  * scheme handler is exercised), then the presentation row mounted into a
- * preset standing scope with one agent joined under it. The agent is the
- * structural capture-session fake from the presentation harness, wired to
- * its live scoped context so own-layer registrations are real.
+ * preset standing scope with a real native Agent. Its factory setup is held
+ * at an explicit gate so each test can register global/own-layer tools BEFORE
+ * the native agent/created announcement (the production capture boundary).
  */
 async function setupSurface(): Promise<Surface> {
-  const ctx = new Context()
-  await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime, {})
-  // 0.2.2: mount the real native executor (as the shipped host does) — prompt assembly resolves executor-owned sections.
-  await ctx.plugin(NativeToolExecutor)
+  const ctx = await setupNativeHost()
+  const root = await mkdtemp(join(tmpdir(), 'better-surface-sessions-'))
+  onTestFinished(async () => {
+    await ctx.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  })
+  await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
   const runtimeFiber = await fakeRuntime(ctx)
   onTestFinished(async () => { await (runtimeFiber as { dispose(): Promise<void> }).dispose() })
   const servicesFiber = await ctx.plugin({
@@ -68,7 +70,7 @@ async function setupSurface(): Promise<Surface> {
       // the inject wait — and tracking the live list keeps the harness
       // honest when sibling waves extend it.
       for (const service of urlSchemaInject) {
-        if (service === 'tools') continue
+        if (c.get(service) !== undefined) continue
         c.provide(service, {})
       }
     },
@@ -91,33 +93,33 @@ async function setupSurface(): Promise<Surface> {
   onTestFinished(async () => { await presentationFiber.dispose() })
 
   const events: { type: string, data: unknown }[] = []
-  const agent = {
-    id: SessionId('dashr-agent'),
-    session: {
-      header: { cwd: process.cwd() },
-      append: (type: string, data: unknown) => { events.push({ type, data }) },
+  ctx.on('session/event', (session, event) => {
+    if (session.id === 'dashr-agent') events.push({ type: event.type, data: event.data })
+  })
+  const { agent: neighbor } = await ctx.agents.create({ sessionId: SessionId('ptc-agent') })
+  const ready = Promise.withResolvers<Agent>()
+  const start = Promise.withResolvers<void>()
+  const creation = ctx.agents.create({
+    sessionId: SessionId('dashr-agent'),
+    meta: { cwd: process.cwd() },
+    setup: async (_agentCtx, agent) => {
+      bindScopeParent(agent, presetKey)
+      ready.resolve(agent)
+      await start.promise
     },
-  } as unknown as Agent
-  const agentScope = createScope(preset.ctx, agent, { parent: presetKey })
-  onTestFinished(() => agentScope.dispose())
-  ;(agent as unknown as { ctx: Context }).ctx = agentScope.ctx
-
-  const neighbor = { id: SessionId('ptc-agent') } as Agent
-  const neighborScope = createScope(host, neighbor)
-  onTestFinished(() => neighborScope.dispose())
-
+  })
+  // Propagate setup failures rather than leaving the fixture waiting for ready.
+  void creation.catch(ready.reject)
+  onTestFinished(async () => {
+    start.resolve()
+    await (await creation).dispose()
+  })
+  const agent = await ready.promise
   return {
-    ctx,
-    agent,
-    events,
-    agentCtx: agentScope.ctx,
-    neighbor,
+    ctx, agent, events, agentCtx: agent.ctx, neighbor,
     startSession: async () => {
-      agentEvents(ctx, agent).emit('agent/created', { source: 'startup' })
-      // The agent install effect is async (2026-09-13 orthogonality reshape:
-      // installHashline awaits) — flush so the wrapper registrations land
-      // before assertions.
-      await new Promise((r) => setTimeout(r, 0))
+      start.resolve()
+      await creation
     },
   }
 }

@@ -1,13 +1,12 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { FakeCellRuntime, fakeRuntime, runCell, setupPresentation } from '../helpers.ts'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 
 /**
  * The `llm_completion` tool (native-tools Wave2): one-shot, toolless,
  * historyless LLM call over the host-plane `ctx.llm` service. These tests
- * mount a fake llm service that records the GenerateOptions it received and
+ * use native llm/stream middleware to record GenerateOptions and emit fixed
  * streams a fixed text, then drive the tool through the real registry
  * pipeline (cell → auto-bridge → dispatch → execute) and assert: route
  * follows the calling agent, the request carries no tools and exactly one
@@ -40,28 +39,24 @@ async function fakeLlm(
   chunks: () => StreamChunk[] = () => textChunks('FAKE-JUDGE-VERDICT'),
 ): Promise<RecordedCall[]> {
   const calls: RecordedCall[] = []
-  const fiber = await ctx.plugin({ name: 'fake-llm', apply(c) {
-    c.provide('llm', {
-      stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-        calls.push({
-          provider: options.provider,
-          model: options.model,
-          system: options.system,
-          maxTokens: options.maxTokens,
-          sessionId: options.sessionId,
-          messageCount: options.messages.length,
-          promptText: String((options.messages[0] as { content: readonly { type: string, text?: string }[] }).content.filter(b => b.type === 'text').map(b => b.text).join(' ')),
-          tools: options.tools,
-          signalPresent: options.signal !== undefined,
-        })
-        async function* iterate(): AsyncIterable<StreamChunk> {
-          yield* chunks()
-        }
-        return iterate()
-      },
+  const dispose = ctx.on('llm/stream', (options: GenerateOptions): AsyncIterable<StreamChunk> => {
+    calls.push({
+      provider: options.provider,
+      model: options.model,
+      system: options.system,
+      maxTokens: options.maxTokens,
+      sessionId: options.sessionId,
+      messageCount: options.messages.length,
+      promptText: String((options.messages[0] as { content: readonly { type: string, text?: string }[] }).content.filter(b => b.type === 'text').map(b => b.text).join(' ')),
+      tools: options.tools,
+      signalPresent: options.signal !== undefined,
     })
-  } })
-  onTestFinished(() => fiber.dispose())
+    async function* iterate(): AsyncIterable<StreamChunk> {
+      yield* chunks()
+    }
+    return iterate()
+  })
+  onTestFinished(() => { dispose() })
   return calls
 }
 
@@ -129,7 +124,10 @@ describe('llm_completion tool', () => {
   })
 
   it('answers a structured error when no llm service is mounted', async () => {
-    const { ctx, agent } = await setupPresentation(fakeRuntime)
+    // The native loop owns llm on its host plane; this presentation scope
+    // deliberately has no llm provider, via Cordis service isolation.
+    const { ctx, agent, preset } = await setupPresentation(fakeRuntime, {}, undefined, { presentationLlm: false })
+    expect(preset.ctx.get('llm')).toBeUndefined()
     const runtime = ctx.get('replRuntime') as FakeCellRuntime
     runtime.behavior = async (request) => {
       const binding = request.bindings.find(b => b.global === 'tool')?.functions['llm_completion']

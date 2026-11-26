@@ -12,6 +12,9 @@
  * cannot tell the difference.
  */
 
+import type { PeerScope } from '@deepseek-ai/dsh-client-connection'
+import type { WorldPeerLease } from './world-peers.js'
+
 /** The structural face of a typertGateway service instance. */
 export interface GatewayFace {
   dispatchRpc(endpoint: string, payload: unknown, signal: AbortSignal): Promise<unknown>
@@ -31,6 +34,8 @@ export interface ForeignTarget {
    * Wire adapters (mesh federation) omit it: the far end supplies its own.
    */
   peer?: unknown
+  /** Destination-owned caller scopes for the public Hub carrier. */
+  acquirePeer?(source: PeerScope): WorldPeerLease
 }
 
 const targets = new Map<string, ForeignTarget>()

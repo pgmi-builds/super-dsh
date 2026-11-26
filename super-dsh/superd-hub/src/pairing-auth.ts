@@ -1,39 +1,35 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { HostConnectionHandle, ConnectionIndexRequest, ConnectionIndexResponse } from '@deepseek-ai/dsh-client-connection'
-import type {} from '@deepseek-ai/dsh-host-webserver'
+import type { WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 
-export const PAIRING_AUTH_PATH = '/superd/pair-auth'
-
-/** Exchange the native launch token without taking ownership of the password page. */
-export function handlePairingAuth(
-  request: ConnectionIndexRequest,
-  response: ConnectionIndexResponse,
-  connection: Pick<HostConnectionHandle, 'authorizeIndex'>,
-): void {
-  if (request.method !== 'GET') {
-    response.writeHead(405, { allow: 'GET', 'cache-control': 'no-store' })
-    response.end()
-    return
+/** Collect a native launch-token entry for MACHINE federation, not browser pairing.
+ * No token/seed is reconstructed and no authentication provider is replaced.
+ */
+export function pairingTokenUrl(ctx: Context, origin: string): string | undefined {
+  const entries: WebEntryUrl[] = []
+  let expectedOrigin: string
+  try { expectedOrigin = new URL(origin).origin } catch { return undefined }
+  const webServer = ctx.get('webServer')
+  if (webServer === undefined) return undefined
+  ctx.emit(webServer, 'webserver/entry-url', origin, entries)
+  // Older native hosts expose a launch URL directly on Connection. Never use
+  // that path on registry-based hosts or to override ambiguous contributors.
+  if (entries.length === 0) {
+    const connection = ctx.get('connection') as unknown as { authentication?: unknown; authenticatedUrl?: (base: string) => string } | undefined
+    if (typeof connection === 'object' && connection !== null && !('authentication' in connection) && typeof connection.authenticatedUrl === 'function') {
+      try { entries.push({ label: 'native-token', open: false, url: connection.authenticatedUrl(new URL('/', origin).href) }) } catch { return undefined }
+    }
   }
-  const url = new URL(request.url ?? PAIRING_AUTH_PATH, 'http://dsh.invalid')
-  const tokens = url.searchParams.getAll('token')
-  if (tokens.length !== 1 || tokens[0] === '') {
-    response.writeHead(401, { 'cache-control': 'no-store' })
-    response.end()
-    return
+  const candidates = new Set<string>()
+  for (const entry of entries) {
+    let url: URL
+    try { url = new URL(entry.url) } catch { continue }
+    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== expectedOrigin
+      || url.username !== '' || url.password !== '' || url.pathname !== '/' || url.hash !== '') continue
+    const tokens = url.searchParams.getAll('token')
+    if (tokens.length === 1 && tokens[0] !== '' && [...url.searchParams.keys()].every(key => key === 'token')) {
+      candidates.add(url.href)
+    }
   }
-  // Host headers keep native authority binding. Connection alone checks the
-  // process token and signs the cookie; no credential or verifier is copied.
-  if (connection.authorizeIndex({ method: 'GET', url: '/' + url.search, headers: request.headers }, response)) {
-    response.writeHead(401, { 'cache-control': 'no-store' })
-    response.end()
-  }
-}
-
-/** Called only in ctx0's real WebServer/Connection injection scope. */
-export function registerPairingAuth(ctx: Context): void {
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact', path: PAIRING_AUTH_PATH,
-    handler: (request, response) => handlePairingAuth(request, response, ctx.connection),
-  }), 'superd-hub: native pairing authentication')
+  // Ambiguous providers must not silently select a different principal.
+  return candidates.size === 1 ? [...candidates][0] : undefined
 }

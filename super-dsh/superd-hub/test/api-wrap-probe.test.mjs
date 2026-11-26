@@ -13,6 +13,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRuntimeResolution, loadProfile, PluginPackages, boot } from '@deepseek-ai/dsh-app-boot'
 import { Context } from '@deepseek-ai/cordis'
+import { ownerAuthentication } from './native-server.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = join(HERE, '../../..')  // repo root (worktree or main checkout alike)
@@ -93,12 +94,11 @@ test('Q2+Q3 connection/request waterfall: observe query, veto+answer', async () 
       }
       return next()
     })
-    // authenticate: mint the launch token via the connection service face
-    const authed = ctx.connection.authenticatedUrl(`http://127.0.0.1:${port}/`)
-    const r0 = await fetch(authed, { redirect: 'manual' })
-    const cookie = (r0.headers.get('set-cookie') ?? '').split(';')[0]
-    console.log('Q0: auth r0 status', r0.status, 'loc', r0.headers.get('location'), 'cookie', (r0.headers.get('set-cookie') ?? 'NONE').slice(0, 40), 'body', (await r0.text()).slice(0, 60), 'url', authed.slice(0, 80))
-    assert.ok(cookie.length > 0, `auth cookie minted (got ${JSON.stringify(cookie)})`)
+    // Native admission happens before the waterfall, not via retired launch-token APIs.
+    const { cookie } = ownerAuthentication(ctx)
+    const denied = await fetch(`http://127.0.0.1:${port}/api/some.endpoint?agent=codex`, { method: 'POST', body: '{}' })
+    assert.equal(denied.status, 401)
+    assert.equal(seen.url, undefined, 'unauthenticated traffic never reaches the waterfall')
     const r1 = await fetch(`http://127.0.0.1:${port}/api/some.endpoint?x=1`, { method: 'POST', body: '{}', headers: { cookie } })
     console.log('Q2: observer saw', seen.url, '| passthrough status', r1.status)
     assert.equal(seen.url, '/api/some.endpoint?x=1')

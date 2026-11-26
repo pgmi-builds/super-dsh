@@ -27,7 +27,6 @@ import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
 import { registerSelectorRpc, registryTargets } from './rpc.js'
 import { registerMeshRpc } from './mesh-rpc.js'
-import { registerPairingAuth } from './pairing-auth.js'
 import { startReprobeSweep } from './mesh-link.js'
 import { federatedGatewayOf, startMeshFederation } from './mesh-federate.js'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
@@ -95,16 +94,8 @@ export function apply(ctx: Context, config?: HubConfig): void {
     const real = host.get('webServer')
     if (real instanceof WorldWebServer) return
     installHubRemoteTransport(host, { home })
-    registerPairingAuth(host)
-    const connection = host.get('connection') as {
-      authorizeIndex(req: unknown, res: unknown): boolean
-      requestRejection(req: unknown): number | undefined
-    }
-    // The gate is ctx0's authorize source (connection.authorizeIndex); the
-    // addressed world resolves per request through the live foreign-target
-    // table — never a shared selection. The requestRejection face is the
-    // ctx0 browser-trust fence: auth first, then Host/Origin — the family is
-    // never weaker than the neighbors carrying identical traffic.
+    // Required WebServer policies apply native authentication and source fences.
+    // Each route checks owner identity before crossing into a world or OS lane.
     //
     // Demux (mesh P2 Task 3, spec §3.2 dual-key): the mesh FEDERATION table
     // first — an exact a6 match is the canonical spelling and beats label
@@ -126,8 +117,7 @@ export function apply(ctx: Context, config?: HubConfig): void {
     )
     host.effect(() => registerHubRoute({
       real: real as RealWebServerFace,
-      authorize: (req, res) => connection.authorizeIndex(req, res),
-      requestRejection: (req) => connection.requestRejection(req),
+      admissionContext: host,
       gatewayOf: (label) => {
         const federated = federatedGatewayOf(label)
         if (federated !== undefined) return { key: label, gateway: federated } as unknown as { gateway: CarrierGatewayFace, peer?: unknown }
@@ -136,20 +126,14 @@ export function apply(ctx: Context, config?: HubConfig): void {
         return getTarget(label) as unknown as { gateway: CarrierGatewayFace, peer?: unknown } | undefined
       },
     }), 'superd-hub: /hub route family')
-    // P4 §8.2: the PTY executor's upgrade route — same gate as the /hub family
-    // (authorizeIndex cookie auth first, then the browser-trust fence). The
-    // dumb pump lives in exec-pty-rpc.ts; remote-provider owns the shared initiator implementation.
+    // PTY and binary file upgrades receive admitted Peers from the native carrier.
     // The async effect belongs to this Connection injection: disposal waits
     // for setup and releases its route even when setup finishes during unload.
-    host.effect(() => registerRemoteFileRpc(real as RealWebServerFace, {
-      authorize: (req, res) => connection.authorizeIndex(req, res),
-      requestRejection: req => connection.requestRejection(req),
-    }), 'superd-hub: binary file upgrade route')
+    host.effect(() => registerRemoteFileRpc(real as RealWebServerFace, { admissionContext: host }), 'superd-hub: binary file upgrade route')
     host.effect(async () => {
       try {
         return await registerPtyExecutor(real as RealWebServerFace, {
-          authorize: (req, res) => connection.authorizeIndex(req, res),
-          requestRejection: (req) => connection.requestRejection(req),
+          admissionContext: host,
           log: consoleA2aLog(),
         })
       } catch {

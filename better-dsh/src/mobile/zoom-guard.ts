@@ -31,7 +31,7 @@
  * - **Fully self-contained bodies**: no module-scope identifiers, no helper
  *   calls, no shared constants. A bundler may rename the declaration, but a
  *   renamed free reference would be a `ReferenceError` on the page. The
- *   eval-style tests in `test/web-trust.spec.ts` execute the real generated
+ *   eval-style tests in `test/zoom-guard.spec.ts` execute the real generated
  *   script against a stub DOM, so any such leak fails the suite.
  *
  * @module dashr/mobile/zoom-guard

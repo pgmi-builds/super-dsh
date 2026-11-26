@@ -31,8 +31,50 @@
  * sole foreign entry.
  */
 
+import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import type { Context } from '@deepseek-ai/cordis'
+import type { PeerScope } from '@deepseek-ai/dsh-client-connection'
 /** Route match kind (mirrors the upstream contract). */
 export type WebRouteKind = 'exact' | 'prefix'
+
+/** Route admission is performed by the real WebServer before dispatch. */
+export type AdmittedPeer = PeerScope
+
+/** Never map an anonymous, revoked, or non-owner principal into a world's owner. */
+export function ownerPeerRejection(peer: AdmittedPeer | undefined): 401 | 403 | undefined {
+  if (peer === undefined || peer.signal.aborted) return 401
+  return peer.principal.kind === 'owner' ? undefined : 403
+}
+
+/** Public host Context supplied by the native connection injection. */
+export type AdmissionContext = Pick<Context, 'get'>
+export type OwnerAdmission = { peer: AdmittedPeer } | { rejection: 401 | 403 | 503 }
+
+/** New carriers supply the Peer; old carriers delegate to Connection.admit.
+ * The new authentication registry is a capability boundary: never retry a
+ * missing/rejected new-carrier Peer through a legacy path. Neither branch
+ * invents credentials, source policy, or a substitute owner identity.
+ */
+export function admitOwnerRequest(ctx: AdmissionContext | undefined, request: unknown, peer?: AdmittedPeer): OwnerAdmission {
+  if (peer !== undefined) {
+    const rejection = ownerPeerRejection(peer)
+    return rejection === undefined ? { peer } : { rejection }
+  }
+  try {
+    const value = ctx?.get('connection')
+    if (value === undefined || value === null) return { rejection: 401 }
+    const connection = value as { authentication?: unknown; admit?: (request: unknown) => OwnerAdmission }
+    if ('authentication' in connection) return { rejection: 401 }
+    if (typeof connection.admit !== 'function') return { rejection: 503 }
+    const admission = connection.admit(request)
+    if ('rejection' in admission) {
+      const status = admission.rejection
+      return { rejection: status === 401 || status === 403 || status === 503 ? status : 503 }
+    }
+    const rejection = ownerPeerRejection(admission.peer)
+    return rejection === undefined ? { peer: admission.peer } : { rejection }
+  } catch { return { rejection: 503 } }
+}
 
 /** The slice of node:http we touch (kept structural for testability). */
 export interface WorldRequest { url?: string }
@@ -48,13 +90,15 @@ export type WorldHandler = (req: WorldRequest, ...rest: never[]) => void | Promi
 export interface WorldWebRoute {
   kind: WebRouteKind
   path: string
-  handler: (req: WorldRequest, res: WorldResponse) => void | Promise<void>
+  auth?: 'required' | 'anonymous' | 'deny'
+  handler: (req: WorldRequest, res: WorldResponse, peer?: AdmittedPeer) => void | Promise<void>
 }
 
 /** One exact-path HTTP upgrade registration. */
 export interface WorldWebUpgradeRoute {
   path: string
-  handler: (req: WorldRequest, socket: unknown, head: Buffer) => void | Promise<void>
+  auth?: 'required' | 'anonymous' | 'deny'
+  handler: (req: WorldRequest, socket: unknown, head: Buffer, peer?: AdmittedPeer) => void | Promise<void>
 }
 
 /**
@@ -62,14 +106,8 @@ export interface WorldWebUpgradeRoute {
  * world mount. The type stays for the `/hub` family (`hub-route.ts`), which
  * registers on ctx0's real webServer directly.
  */
-export interface RealWebServerFace {
-  register(route: { kind: WebRouteKind; path: string; handler: never }): () => void
-  registerUpgrade(route: { path: string; handler: never }): () => void
-  registerFallback(handler: never): () => void
-  tapIndex?(transform: (html: string) => string): () => void
-  readonly port?: number
-  readonly host?: string
-}
+export type RealWebServerFace = Pick<WebServer, 'register' | 'registerUpgrade' | 'registerFallback'>
+  & Partial<Pick<WebServer, 'tapIndex' | 'port' | 'host'>>
 
 /** Remove the mount label from `req.url`, preserving the trailing query. */
 export function stripLabelFromUrl(url: string | undefined, labelPath: string): string {
@@ -109,6 +147,8 @@ export class WorldWebServer {
    * keep the same neutral defaults the disconnected read-through always
    * fell back to — a world owns no socket and no page anyone can hit.
    */
+  get protocol(): 'http:' { return 'http:' }
+
   get port(): number {
     return 0
   }

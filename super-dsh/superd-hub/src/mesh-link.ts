@@ -22,7 +22,6 @@
  */
 import { type MachineRow, ensureSelf, loadMachines, saveMachines, upsertRemote, listRemotes } from './machines.js'
 import { PACK_VERSION } from './pack-version.js'
-import { PAIRING_AUTH_PATH } from './pairing-auth.js'
 
 /** One roster agent as seen through a successful probe (§6.2 additive fields). */
 export interface ProbeAgent {
@@ -195,12 +194,9 @@ function firstCookiePair(raw: string): string | null {
  * with the status/cause attached.
  */
 export async function mintCookie(origin: string, token: string, fetchImpl: typeof fetch = globalThis.fetch): Promise<string> {
-  // Native peers exchange at /. Super peers also expose a dedicated route
-  // because Better Dash owns / for password login. Both use native auth.
+  // Native authentication owns the root launch-token exchange.
   const root = await exchangeCookie(origin, '/', token, fetchImpl)
   if (root !== undefined) return root
-  const dedicated = await exchangeCookie(origin, PAIRING_AUTH_PATH, token, fetchImpl)
-  if (dedicated !== undefined) return dedicated
   throw new Error(`mesh-link: token mint failed — no dsh-auth-* Set-Cookie in response from ${origin}`)
 }
 
@@ -214,7 +210,6 @@ async function exchangeCookie(origin: string, path: string, token: string, fetch
   } catch (err) {
     throw new Error(`mesh-link: token mint to ${origin} failed — ${errMsg(err)}`)
   }
-  if (path === PAIRING_AUTH_PATH && res.status === 404) return undefined
   if (res.status !== 303 && !(res.status >= 200 && res.status < 300)) {
     throw new Error(`mesh-link: token mint failed — unexpected status ${res.status} from ${origin}`)
   }

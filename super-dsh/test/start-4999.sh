@@ -16,9 +16,9 @@
 # 2026-09-27 user rulings baked in below:
 #   • ports are UNOWNED test ports (4999 included): this rig stops test-owned
 #     occupant units and takes the port; only a non-test listener refuses.
-#   • the auth seed persists in the home's .credentials.yaml — browser cookies
-#     stay valid across restarts (connection.cookieMaxAgeDays, default 30d).
-#     The joint line uses Better Dash's password page for new clients;
+#   • the shared credentials document preserves native browser-cookie signing
+#     state across restarts and rigs (native default lifetime: 30d).
+#     New clients use the authenticated URL printed by the native dsh CLI;
 #     never re-inject cookies between test restarts.
 # 2026-10-09: native WebServer stays on loopback; LAN access uses a test relay.
 set -euo pipefail
@@ -49,7 +49,13 @@ CONSUMER="${SUPERD_TEST_CONSUMER:-super-dsh}"
 case "$CONSUMER" in super-dsh) PRODUCT_KEY=superDash; DEFAULT_PROFILE=superd-pub ;; better-dsh) PRODUCT_KEY=betterDash; DEFAULT_PROFILE=better-pub ;; *) echo "invalid test consumer: $CONSUMER" >&2; exit 1 ;; esac
 PROFILE="${SUPERD_PROFILE:-$DEFAULT_PROFILE}"
 LOG="$REPO/.scratch/superd-${PORT}.log"
-NODE_BIN="/usr/bin/node"
+NODE_BIN="${SUPERD_TEST_NODE_BIN:-$(command -v node)}"
+[ -x "$NODE_BIN" ] || { echo "selected test Node is not executable: $NODE_BIN" >&2; exit 1; }
+NODE_BIN="$("$NODE_BIN" -p 'process.execPath')"
+NODE_DIR="$(dirname "$NODE_BIN")"
+# All build/install subprocesses and the managed unit use the same interpreter.
+# Select a runtime satisfying the chosen DSH anchor's engines.node contract.
+export PATH="$NODE_DIR:$PATH"
 PNPM="pnpm"  # Same canonical executable and default build policy as native UI.
 ANCHOR="${SUPERD_TEST_DSH_ANCHOR:-$REPO/upstream/deepseek-harness/apps/cli/package.json}"
 CLI="$(dirname "$ANCHOR")/lib/bin.js"
@@ -73,7 +79,10 @@ case "$DSH_HOME_DIR" in
   "$REPO/.tests"*) ;;
   *) echo "refusing: DSH home $DSH_HOME_DIR is outside $REPO/.tests (repo red line)" >&2; exit 1 ;;
 esac
-
+# The native installer must use the same guarded test home as the web unit.
+# Setting DSH_HOME only on systemd-run leaves `dsh plugin add` at its default home.
+export DSH_HOME="$DSH_HOME_DIR"
+mkdir -p "$REPO/.scratch"
 RELAY="superd-lan-${PORT}-relay"
 SOCAT_BIN="${SUPERD_SOCAT_BIN:-$(command -v socat || true)}"
 if [ -z "$SOCAT_BIN" ] && [ -x "$REPO/.scratch/socat-runtime/usr/bin/socat" ]; then
@@ -155,6 +164,7 @@ REGISTRY_PORT="${SUPERD_TEST_REGISTRY_PORT:-$((PORT + 10000))}"
 REGISTRY_UPSTREAM="$(cd "$REPO" && npm config get registry)"
 REGISTRY_URL="http://127.0.0.1:${REGISTRY_PORT}/"
 systemctl --user stop "$REGISTRY_UNIT" 2>/dev/null || true
+systemctl --user reset-failed "$REGISTRY_UNIT" 2>/dev/null || true
 systemd-run --user --unit="$REGISTRY_UNIT" \
   --property=WorkingDirectory="$REPO" \
   --property=StandardOutput=append:"$REPO/.scratch/pair-registry-${PORT}.log" \
@@ -287,7 +297,7 @@ chmod 600 "$DSH_HOME_DIR/.env"
 # the browser-session signing secret persists in the SHARED document (the row
 # override above). When it already exists, cookies minted before this restart —
 # and cookies minted by any other rig on this machine — remain valid; the
-# password page serves first mint / new clients. A home that has its
+# native DSH's startup URL serves first mint / new clients. A home that has its
 # own document and no shared one yet seeds the shared file from it, so adopting
 # the convention never invalidates a cookie the user already holds.
 if [ ! -f "$SHARED_CREDENTIALS" ] && [ -f "$DSH_HOME_DIR/.credentials.yaml" ]; then
@@ -330,24 +340,13 @@ if [ -n "${SUPERD_TEST_HTTP_PROXY:-}" ]; then
   PROXY_ARGS+=(--property="Environment=ALL_PROXY=$SUPERD_TEST_HTTP_PROXY")
   PROXY_ARGS+=(--property="Environment=NO_PROXY=localhost,127.0.0.1,::1")
 fi
-# Operator access configuration remains valid when Better's permissive fence
-# is disabled. These are official CLI authorities, not plugin policy overrides.
-HOST_ARGS=()
-# Declare the direct machine entrance on every test port. Only 4999 owns the
-# Caddy-backed test.pc entrance; extra deployment authorities remain additive.
-if [ -n "$LAN_IP" ]; then HOST_ARGS+=(--trusted-host "${LAN_IP}:${PORT}"); fi
-if [ "$PORT" = "4999" ]; then HOST_ARGS+=(--trusted-host "${SUPERD_TEST_WAN_HOST:-test.pc.internal.test}"); fi
-PUBLIC_URL="${SUPERD_TEST_PUBLIC_URL:-}"
-if [ -z "$PUBLIC_URL" ] && [ "$PORT" = "4999" ]; then PUBLIC_URL=https://test.pc.internal.test; fi
-if [ -n "$PUBLIC_URL" ]; then HOST_ARGS+=(--public-url "$PUBLIC_URL"); fi
-if [ -n "${SUPERD_TEST_TRUSTED_HOSTS:-}" ]; then
-  read -r -a TEST_TRUSTED_HOSTS <<< "$SUPERD_TEST_TRUSTED_HOSTS"
-  for authority in "${TEST_TRUSTED_HOSTS[@]}"; do
-    HOST_ARGS+=(--trusted-host "$authority")
-  done
-fi
-if [ "$BIND" = "127.0.0.1" ]; then HOST_ARGS+=(--host 127.0.0.1); fi
-[ "$BIND" = "127.0.0.1" ] || { echo "unsupported SUPERD_BIND: $BIND; use native loopback plus the LAN relay" >&2; exit 1; }
+# Every deployment grants only its own explicit authorities through native CLI
+# flags. No package policy, wildcard domain, or browser-ownership override.
+HOST_FLAGS="$(SUPERD_TEST_WAN_HOST="${SUPERD_TEST_WAN_HOST:-}" \
+  SUPERD_TEST_PUBLIC_URL="${SUPERD_TEST_PUBLIC_URL:-}" \
+  SUPERD_TEST_TRUSTED_HOSTS="${SUPERD_TEST_TRUSTED_HOSTS:-}" \
+  "$NODE_BIN" "$LINE/test/native-web-args.mjs" "$PORT" "$LAN_IP" "$BIND")"
+mapfile -t HOST_ARGS <<< "$HOST_FLAGS"
 systemd-run --user --unit="$UNIT" "${PROXY_ARGS[@]}" \
   --property=WorkingDirectory="$REPO" \
   --property=Environment="DSH_HOME=$DSH_HOME_DIR" \
@@ -355,7 +354,7 @@ systemd-run --user --unit="$UNIT" "${PROXY_ARGS[@]}" \
   --property=Environment="SUPERD_KEEP=1" \
   --property=Environment="SUPERD_TRACE=${SUPERD_TRACE:-0}" \
   --property='UnsetEnvironment=DISPLAY WAYLAND_DISPLAY' \
-  --property=Environment="PATH=${SUPERD_TEST_BIN_DIR:+${SUPERD_TEST_BIN_DIR}:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+  --property=Environment="PATH=$NODE_DIR:${SUPERD_TEST_BIN_DIR:+${SUPERD_TEST_BIN_DIR}:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
   --property=StandardOutput=append:"$LOG" \
   --property=StandardError=append:"$LOG" \
   "$NODE_BIN" "$CLI" \
@@ -371,8 +370,8 @@ done
 
 # LAN relay on every test port, including the Caddy-backed 4999.
 # The native CLI binds loopback; this test-only relay exposes the chosen LAN IP.
-# The CLI declarations above cover both direct and relay access. Better's
-# authentication-only policy remains its own independently delivered behavior.
+# The CLI declarations above cover both direct and relay access, while native
+# authentication and Host/Origin checks remain active with or without Better.
 if [ -n "$LAN_IP" ] && [ "$BIND" = "127.0.0.1" ]; then
   systemd-run --user --unit="$RELAY" \
     --property=StandardOutput=append:"$LOG" \
@@ -386,12 +385,13 @@ if [ -n "$LAN_IP" ] && [ "$BIND" = "127.0.0.1" ]; then
   [ -n "$lan_ok" ] || echo "WARN: socat relay $RELAY not listening on ${LAN_IP}:${PORT}" >&2
 fi
 if [ -n "$SEED_EXISTED" ]; then
-  echo "--- listening on ${PORT}; SHARED auth seed persisted (${SHARED_CREDENTIALS}) — cookies stay"
-  echo "    valid across rigs and restarts (≤30d per authority); new clients use the Better Dash password page."
+  echo "--- listening on ${PORT}; SHARED auth seed persisted (${SHARED_CREDENTIALS})"
+  echo "    Native cookies retain their signing state across rigs/restarts (native default: 30d per authority)."
 else
-  echo "--- listening on ${PORT}; NEW shared seed — sign in through the Better Dash password page."
+  echo "--- listening on ${PORT}; NEW shared seed — use native DSH authentication."
 fi
-# Better's password form or native 401 are valid independent package states.
+echo "    New clients: reopen the authenticated URL printed by the native dsh CLI in $LOG."
+# Native DSH challenges anonymous root requests with 401; no password page.
 # Readiness also requires rejection by a protected API.
 # Actual authenticated app/API behavior is verified separately at acceptance.
 door_ready=""

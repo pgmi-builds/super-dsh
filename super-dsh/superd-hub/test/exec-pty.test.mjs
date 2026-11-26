@@ -7,25 +7,21 @@
 // live in better-dsh (canonical source); only the lane itself is proven here.
 import test from 'node:test'
 import assert from 'assert/strict'
-import { createServer } from 'node:http'
+import { nativeServer } from './native-server.mjs'
 import { createRequire } from 'node:module'
 import { registerPtyExecutor, PTY_EXEC_PATH } from '../dist/exec-pty-rpc.js'
 import { PtySession, buildHubPtyArgv, hubPtyAssets } from '../../remote/plugin.js'
 
 const wsModulePath = createRequire(import.meta.url).resolve('ws')
 
-const spinExecutor = async (authorize) => {
-  const http = createServer()
-  let upgradeHandler = undefined
-  const disposeReg = await registerPtyExecutor({
-    registerUpgrade: ({ handler }) => { upgradeHandler = handler; return () => { upgradeHandler = undefined } },
-  }, { authorize })
-  http.on('upgrade', (req, socket, head) => upgradeHandler?.(req, socket, head))
-  await new Promise((resolve) => http.listen(0, '127.0.0.1', resolve))
-  return {
-    port: http.address().port,
-    async close() { disposeReg(); await new Promise((resolve) => http.close(resolve)) },
-  }
+const spinExecutor = async (accept) => {
+  const wire = await nativeServer((server, ctx) => {
+    // Keep refusal cases, but let native credential admission own the result.
+    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    ctx.connection.authentication.register({ authenticate: request => accept(request) ? peer : undefined })
+    return registerPtyExecutor(server, {})
+  })
+  return { port: wire.server.port, close: () => wire.close() }
 }
 
 const hubSession = (port, overrides = {}) => new PtySession({

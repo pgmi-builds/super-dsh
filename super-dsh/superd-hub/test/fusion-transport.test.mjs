@@ -5,9 +5,7 @@
 // pass everything through untouched in native mode.
 //
 // Script behavior runs in a node:vm sandbox exactly as a page would (the
-// client-shim.test recipe). The injection face is tested against the same
-// emission path web-trust uses (webserver/index-inject listeners), including
-// the hard §3.4 ordering: the fusion row pushes AFTER the web-trust row.
+// native webserver/index-inject event without a Better package dependency.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
@@ -15,7 +13,6 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { renderFusionTransport, Config, apply as applyFusion } from '../dist/fusion-transport.js'
-import { apply as applyWebTrust } from '../../../better-dsh/lib/web-trust.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LINE = join(HERE, '..', '..') // super-dsh composite root
@@ -504,7 +501,7 @@ test('the generated script carries no double quotes (single-quote discipline)', 
 // WITH the mount HTML pass itself — no world page is served, so no pass ever
 // mutates the fusion script (git history keeps the test).
 
-// ---- the injection face: row emitted after web-trust, flag-gated ----
+// ---- the independent injection face: transport and flag share one gate ----
 
 /** The emission harness: inject/ordered-listener semantics of a cordis ctx. */
 function harness() {
@@ -522,39 +519,34 @@ function harness() {
   }
 }
 
-test('the fusion rows push AFTER the web-trust row (spec §3.4, hard)', () => {
+test('fusion emits its transport and flag without a Better WebTrust dependency', () => {
   const ctx = harness()
-  // Composite-patch order (super-dsh/cordis.patch.yml): hub, web-trust, fusion.
-  applyWebTrust(ctx, { trustedPageAuthorities: ['test.pc.internal.test'] })
   applyFusion(ctx, { enabled: true })
   ctx.materialize()
   const table = []
   ctx.emit(table)
-  // Task 4: the fusion listener pushes TWO rows — the transport script plus
-  // the __SUPERD_UI_FUSION__ baked global (one gate, both halves).
-  assert.equal(table.length, 3, 'trust script + fusion transport + fusion flag global')
-  const [trustRow, fusionRow, flagRow] = table
-  assert.equal(trustRow.kind, 'script')
-  assert.equal(trustRow.placement, 'head')
-  assert.ok(trustRow.text.includes('__DSH_TRANSPORT__'), 'the first row is the trust script')
+  assert.equal(table.length, 2, 'fusion transport + fusion flag only')
+  const [fusionRow, flagRow] = table
   assert.equal(fusionRow.kind, 'script')
   assert.equal(fusionRow.placement, 'head')
-  assert.ok(fusionRow.text.includes('__SUPERD_UI_STATE__'), 'the second row is the fusion transport')
-  assert.deepEqual(flagRow, { kind: 'global', name: '__SUPERD_UI_FUSION__', value: true }, 'the third row is the baked flag global')
-  assert.equal(table.indexOf(fusionRow) > table.indexOf(trustRow), true, 'the fusion script is evaluated after the trust verdict')
+  assert.ok(fusionRow.text.includes('__SUPERD_UI_STATE__'))
+  assert.deepEqual(flagRow, { kind: 'global', name: '__SUPERD_UI_FUSION__', value: true })
+  const sandbox = { URL }
+  vm.runInContext(fusionRow.text, vm.createContext(sandbox))
+  assert.equal(sandbox.__SUPERD_UI_STATE__.activeAgent, 'native')
+  assert.equal(sandbox.__DSH_TRANSPORT__, undefined, 'fusion boot does not manufacture a trust verdict')
 })
 
-test('served in order, the trust verdict survives the fusion install', () => {
-  const ctx = harness()
-  applyWebTrust(ctx, { trustedPageAuthorities: ['test.pc.internal.test'] })
-  applyFusion(ctx, { enabled: true })
-  ctx.materialize()
-  const table = []
-  ctx.emit(table)
-  const sandbox = { window: {}, location: { hostname: 'test.pc.internal.test', origin: 'http://test.pc.internal.test' }, URL }
-  const context = vm.createContext(sandbox)
-  for (const row of table) vm.runInContext(row.text, context, { filename: `${row.kind}.js` })
-  assert.equal(sandbox.window.__DSH_TRANSPORT__?.ownsHost, true, 'ownsHost survives the fusion script on a trusted authority')
+test('fusion preserves an existing real transport and its ownsHost semantics', async () => {
+  const { sandbox, install } = page()
+  const transport = { ownsHost: true, streamBaseUrl: 'http://carrier.internal.test', fetch: sandbox.fetch }
+  sandbox.__DSH_TRANSPORT__ = transport
+  install()
+  assert.equal(sandbox.__DSH_TRANSPORT__, transport, 'shell transport identity and ownership are retained')
+  assert.equal(transport.ownsHost, true)
+  sandbox.__SUPERD_UI_STATE__.setAgent('codex')
+  await sandbox.fetch('/api/session.list')
+  assert.equal(sandbox.calls.fetch[0].input, '/hub/api/session.list?agent=codex')
 })
 
 test('flag off: the component stays dormant — no listener, no row, no script', () => {

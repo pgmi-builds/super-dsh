@@ -10,14 +10,8 @@
  *                                the only ingress (pre-T-D posture, kept).
  *   2. `hmr` disabled          — a world's composition is a spawn-time fact;
  *                                the profile-hmr reload chain must never arm.
- *   3. `web-runtime` disabled  — the web-app glue row: it mounted the
- *                                frontend-static fallback owner over the
- *                                virtual server, printed the URL line, opened
- *                                the browser, and registered the web-surface
- *                                prompt section. Its ONE data-plane leg — the
- *                                `webRuntime` values the `connection` row
- *                                injects — moved into the world mount row
- *                                (neutral facts, see `world-entry.ts`).
+ *   3. `web-runtime` disabled — no frontend-static, URL printing or browser
+ *      handoff. The native `web-startup` row retains invocation facts.
  *   4. `client-hmr` disabled   — the client-plugin reload chain; nothing ever
  *                                loads a world page to reload.
  *   5. `modules` still waits   — the client-modules row (and any other row
@@ -26,8 +20,7 @@
  *                                provides; the virtual server swallows every
  *                                registration (T-C), so the tree boots
  *                                unchanged while nothing is ever served.
- *   6. insert the world rows   — the mount row (virtual `webServer` + neutral
- *                                `webRuntime` provider) and the HUB row (the
+ *   6. insert the world rows — the mount's virtual `webServer` and HUB row
  *                                `/api/agent-runtime` face /hub can reach
  *                                through the world's own data plane). The
  *                                world page-trust row is GONE (T-D): its only
@@ -69,13 +62,11 @@ export type WorldPatchLayer =
  *
  *   1. `webserver` off — the world owns no socket (the hub serves its face);
  *   2. `hmr` off — the composition is a spawn-time fact;
- *   3. `web-runtime` off — no frontend-static mount, no URL line, no browser
- *      handoff, no web-surface prompt (T-D; its `webRuntime` provider moved
- *      into the mount row);
+ *   3. `web-runtime` off — no frontend-static mount or browser handoff;
+ *      native `web-startup` retains invocation facts;
  *   4. `client-hmr` off — no client reload chain (T-D);
  *   5. `modules` waits for the virtual `webServer` the mount row provides;
- *   6. the world rows: the mount (virtual `webServer` + neutral `webRuntime`)
- *      and the hub (`/api/agent-runtime` face on the world's data plane).
+ *   6. the world rows: the mount's virtual `webServer` and the hub.
  * @param key - runtime key (`omp`, `codex`, …) — the mount label.
  * @returns patch layers to append to the world's composition.
  */
@@ -159,15 +150,11 @@ export function worldMountPatches(key: string, ownerId?: string): readonly World
     // worldMountPatches (webserver re-enabled on 3080, world rows gone).
     // Worlds must stay hmr-less: their composition is a spawn-time fact.
     { id: 'hmr', disabled: true },
-    // T-D (2026-09-26): the world webui rows off. The `web-runtime` row is the
-    // web-app glue that mounted frontend-static over the virtual server and
-    // announced a URL nobody can reach (`/hub` is the sole entry); the world
-    // keeps only its data plane. Its `webRuntime` provider — the ONE
-    // data-plane leg (the `connection` row injects it) — is re-provided by the
-    // mount row with the same neutral facts (loopback bind ⇒ no LAN
-    // literals; the deploy-level trusted-host extras ride along).
+    // Keep native web-startup; the world has no page/runtime or browser auth.
+    // The virtual server only supports data-plane registrations.
     { id: 'web-runtime', disabled: true },
     { id: 'client-hmr', disabled: true },
+    { id: 'authentication-token', disabled: true },
     // PARKED, not disabled: the modules row's activation work fails in world
     // trees (no built client bundles) and the omp fiber treats it as
     // required — waiting on the never-provided webServer keeps it inert

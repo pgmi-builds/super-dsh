@@ -32,10 +32,13 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { toolCallId } from '../src/tool-call-id.ts'
-import { createScope } from '@deepseek-ai/dsh-scope'
+import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import type { Scope } from '@deepseek-ai/dsh-scope'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import AgentRegistry, { type Agent, type CreateAgentOptions } from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import LlmRuntime from '@deepseek-ai/dsh-llm'
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { ReplRuntime } from '../src/vendored/repl-runtime.ts'
 import type { CodeRunRequest, CodeRunResult } from '../src/vendored/repl-runtime.ts'
 import Presentation from '../src/index.ts'
@@ -68,9 +71,9 @@ export interface Harness {
   /** The "preset" standing scope the presentation plugin is mounted into. */
   preset: Scope
   /** The agent scope joined under the preset (the model-facing composition), with session capture. */
-  agent: { scope: Scope; agent: Agent; events: { type: string; data: unknown }[] }
+  agent: { scope: Pick<Scope, 'ctx' | 'dispose'>; agent: Agent; events: { type: string; data: unknown }[] }
   /** A second, unrelated agent scope with NO presentation row (the PTC neighbor). */
-  other: { scope: Scope; agent: Agent }
+  other: { scope: Pick<Scope, 'ctx' | 'dispose'>; agent: Agent }
 }
 
 /**
@@ -83,15 +86,10 @@ export interface Harness {
 export async function setupPresentation(
   runtime: ((ctx: Context) => Promise<unknown>) | false,
   config: Config = {},
-  agentRoute?: { provider?: string, model?: string },
+  agentRoute?: CreateAgentOptions['agentOptions'],
+  options: { presentationLlm?: boolean } = {},
 ): Promise<Harness> {
-  const ctx = new Context()
-  await ctx.plugin(SystemPrompt, {})
-  await ctx.plugin(ToolRuntime, {})
-  // 0.2.2: prompt assembly resolves executor-owned sections, so the unit
-  // compositions mount the REAL native executor (as the shipped host does) —
-  // without it `systemPrompt.assemble` throws ToolExecutorUnavailableError.
-  await ctx.plugin(NativeToolExecutor)
+  const ctx = await setupNativeHost()
   if (runtime !== false) {
     const runtimeFiber = await runtime(ctx)
     // The runtime service (a real kernel provider owns a subprocess) must be
@@ -110,44 +108,44 @@ export async function setupPresentation(
 
   // The "preset": a standing scope whose ctx mounts the presentation row.
   const presetKey = { preset: 'dashr' }
-  const preset = createScope(host, presetKey)
+  const preset = createScope(options.presentationLlm === false ? host.isolate('llm') : host, presetKey)
   onTestFinished(() => preset.dispose())
   const fiber = await preset.ctx.plugin(Presentation, config)
   onTestFinished(() => fiber.dispose())
 
-  // One agent joined under the preset (a structural fake whose session
-  // captures appends — the audit assertions read `events`), one neighbor
-  // without the row.
+  // Use the native factory: Session validation, scope ownership, creation
+  // announcements and disposal are exercised, not structural Agent casts.
   const events: { type: string; data: unknown }[] = []
-  const dashrAgent = {
-    id: SessionId('dashr-agent'),
-    ...agentRoute === undefined ? {} : { options: agentRoute },
-    session: {
-      // `parentSession` set so the agent_message(receiver='parent') bridge's
-      // root-guard passes and the sendMessage uplink is exercised (0.1.5 seam).
-      header: { cwd: process.cwd(), parentSession: SessionId('dashr-parent') },
-      append: (type: string, data: unknown) => { events.push({ type, data }) },
-    },
-  } as unknown as Agent
-  const agentScope = createScope(preset.ctx, dashrAgent, { parent: presetKey })
-  onTestFinished(() => agentScope.dispose())
-  const otherAgent = { id: SessionId('ptc-agent') } as Agent
-  const otherScope = createScope(host, otherAgent)
-  onTestFinished(() => otherScope.dispose())
-  return { ctx, preset, agent: { scope: agentScope, agent: dashrAgent, events }, other: { scope: otherScope, agent: otherAgent } }
+  ctx.on('session/event', (session, event) => {
+    if (session.id === 'dashr-agent') events.push({ type: event.type, data: event.data })
+  })
+  const handle = await ctx.agents.create({
+    sessionId: SessionId('dashr-agent'),
+    agentOptions: agentRoute ?? {},
+    meta: { cwd: process.cwd(), parentSession: SessionId('dashr-parent') },
+    setup: (_agentCtx, agent) => { bindScopeParent(agent, presetKey) },
+  })
+  const neighbor = await ctx.agents.create({ sessionId: SessionId('ptc-agent') })
+  return {
+    ctx, preset,
+    agent: { scope: { ctx: handle.agent.ctx, dispose: handle.dispose }, agent: handle.agent, events },
+    other: { scope: { ctx: neighbor.agent.ctx, dispose: neighbor.dispose }, agent: neighbor.agent },
+  }
 }
 
-/** A structural fake of the owning agent: captures session appends. */
-export function fakeAgent(): { agent: Agent; events: { type: string; data: unknown }[] } {
-  const events: { type: string; data: unknown }[] = []
-  const agent = {
-    id: SessionId('audit-agent'),
-    session: {
-      header: { cwd: process.cwd() },
-      append: (type: string, data: unknown) => { events.push({ type, data }) },
-    },
-  } as unknown as Agent
-  return { agent, events }
+/** Minimal real host plane, with no persistence or network/model requests. */
+export async function setupNativeHost(): Promise<Context> {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(LlmRuntime)
+  await ctx.plugin(SystemPrompt, {})
+  await ctx.plugin(ToolRuntime, {})
+  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentLoop, { agents: [] })
+  return ctx
 }
 
 /**

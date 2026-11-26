@@ -78,17 +78,14 @@ it('real scoped tool advertises binary copy and returns a declared verified rece
     }
 });
 it('real scoped tool copies Hub-to-Hub through complete origin staging without SSH aliases', async () => {
-    const { createServer } = await import('node:http');
     const { registerRemoteFileRpc } = await import('../../../super-dsh/superd-hub/dist/remote-file-rpc.js');
     const { installHubRemoteTransport } = await import('../../../super-dsh/superd-hub/dist/remote-row.js');
     const { upsertRemote } = await import('../../../super-dsh/superd-hub/dist/machines.js');
     const { createRealRemoteHarness } = await import('./real-harness.ts');
-    const h = await createRealRemoteHarness({ copies: 1 }), home = await mkdtemp(join(tmpdir(), 'hub-copy-tool-')), server = createServer();
-    let handler: Parameters<Parameters<typeof registerRemoteFileRpc>[0]['registerUpgrade']>[0]['handler'] | undefined;
-    const off = await registerRemoteFileRpc({ registerUpgrade: route => { handler = route.handler; return () => { handler = undefined; }; } }, { authorize: req => (req as import('node:http').IncomingMessage).headers.cookie === 'paired=yes' });
-    server.on('upgrade', (req, socket, head) => handler?.(req, socket, head));
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    const origin = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+    const { nativeHubServer } = await import('./native-hub-server.ts');
+    const h = await createRealRemoteHarness({ copies: 1 }), home = await mkdtemp(join(tmpdir(), 'hub-copy-tool-'));
+    const endpoint = await nativeHubServer(server => registerRemoteFileRpc(server, {}), { cookie: 'paired=yes' });
+    const origin = endpoint.origin;
     for (const id of ['src1', 'dst1'])
         upsertRemote(home, { id, name: 'paired-only', origin, cookie: 'paired=yes', enabled: true, addedAt: Date.now() });
     const row = await h.ctx.plugin({ name: 'hub-copy', apply: ctx => installHubRemoteTransport(ctx, { home }) });
@@ -105,8 +102,7 @@ it('real scoped tool copies Hub-to-Hub through complete origin staging without S
     finally {
         await h.dispose();
         await row.dispose();
-        await off();
-        await new Promise<void>(r => server.close(() => r()));
+        await endpoint.close();
         await rm(home, { recursive: true, force: true });
     }
 }, 12000);
@@ -114,17 +110,16 @@ it('real scoped Agent disposal awaits partitioned Hub worker, socket and origin 
     const { createServer } = await import('node:http'), { createRequire } = await import('node:module'), { open, readlink } = await import('node:fs/promises');
     const { WebSocket, WebSocketServer } = createRequire(new URL('../../../super-dsh/superd-hub/package.json', import.meta.url))('ws');
     const mod = await import('../../../super-dsh/superd-hub/dist/remote-file-rpc.js'), { installHubRemoteTransport } = await import('../../../super-dsh/superd-hub/dist/remote-row.js'), { upsertRemote } = await import('../../../super-dsh/superd-hub/dist/machines.js'), { createRealRemoteHarness } = await import('./real-harness.ts');
-    const h = await createRealRemoteHarness({ copies: 1 }), home = await mkdtemp(join(tmpdir(), 'agent-file-partition-')), src = join(home, 'source'), receiver = createServer(), proxy = createServer(), peers = new Set<any>();
+    const { nativeHubServer } = await import('./native-hub-server.ts');
+    const h = await createRealRemoteHarness({ copies: 1 }), home = await mkdtemp(join(tmpdir(), 'agent-file-partition-')), src = join(home, 'source'), proxy = createServer(), peers = new Set<any>();
     const file = await open(src, 'w');
     await file.truncate(256 * 1024 * 1024);
     await file.close();
-    let handler: any, drop = false, pid: number | undefined, ownedRoot: string | undefined, row: any;
-    const off = await mod.registerRemoteFileRpc({ registerUpgrade: r => { handler = r.handler; return () => { handler = undefined; }; } }, { authorize: () => true });
-    receiver.on('upgrade', (req, socket, head) => handler?.(req, socket, head));
-    await new Promise<void>(r => receiver.listen(0, '127.0.0.1', r));
+    let drop = false, pid: number | undefined, ownedRoot: string | undefined, row: any;
+    const endpoint = await nativeHubServer(server => mod.registerRemoteFileRpc(server, {}));
     const wss = new WebSocketServer({ noServer: true });
     proxy.on('upgrade', (req, socket, head) => wss.handleUpgrade(req, socket, head, (down: any) => {
-        const up = new WebSocket(`ws://127.0.0.1:${(receiver.address() as import('node:net').AddressInfo).port}${mod.REMOTE_FILE_PATH}`);
+        const up = new WebSocket(`${endpoint.origin.replace(/^http/, 'ws')}${mod.REMOTE_FILE_PATH}`);
         peers.add(up);
         peers.add(down);
         const queued: any[] = [];
@@ -190,9 +185,9 @@ it('real scoped Agent disposal awaits partitioned Hub worker, socket and origin 
             socket.terminate();
         await h.dispose();
         await row?.dispose();
-        await off();
+        await endpoint.close();
         wss.close();
-        await Promise.all([new Promise<void>(r => receiver.close(() => r())), new Promise<void>(r => proxy.close(() => r()))]);
+        await new Promise<void>(r => proxy.close(() => r()));
         await rm(home, { recursive: true, force: true });
     }
 }, 20000);

@@ -3,28 +3,57 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import { checkPairLogin } from './check-pair-login.mjs'
 
-async function withServer(apiStatus, run, indexStatus = 200) {
+// HTTP contract fixtures only; no DSH launcher, credentials, or live test home.
+async function withServer({ indexStatus = 401, apiStatus = 401, indexBody = 'dsh web authentication required; reopen the URL printed by dsh web.\n', redirectPath }, run) {
+  const requests = []
   const server = createServer((request, response) => {
-    if (request.url === '/') { response.writeHead(indexStatus); response.end('<form method="post" action="/"><input name="password" type="password"></form>') }
-    else { response.writeHead(apiStatus); response.end('{}') }
+    requests.push({ method: request.method, url: request.url, cookie: request.headers.cookie, authorization: request.headers.authorization })
+    if (request.url === '/') {
+      response.writeHead(indexStatus, redirectPath ? { location: redirectPath } : {})
+      response.end(indexBody)
+    } else if (request.url === '/api/session/list') {
+      response.writeHead(apiStatus, redirectPath ? { location: redirectPath } : {})
+      response.end('{}')
+    } else if (request.url === '/challenge') {
+      response.writeHead(401)
+      response.end('unauthorized')
+    } else {
+      response.writeHead(404)
+      response.end()
+    }
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  try { await run(`http://127.0.0.1:${server.address().port}`) }
+  try { await run(`http://127.0.0.1:${server.address().port}`, requests) }
   finally { await new Promise(resolve => server.close(resolve)) }
 }
-test('login form 200 is readiness only; protected API must reject anonymous requests', async () => {
-  await withServer(401, async base => {
-    assert.deepEqual(await checkPairLogin(base), { passwordForm: true, anonymousApiStatus: 401 })
+
+test('native DSH root and protected API both reject anonymous requests', { timeout: 5000 }, async () => {
+  await withServer({}, async (base, requests) => {
+    assert.deepEqual(await checkPairLogin(base), { anonymousIndexStatus: 401, anonymousApiStatus: 401 })
+    assert.deepEqual(requests, [
+      { method: 'GET', url: '/', cookie: undefined, authorization: undefined },
+      { method: 'POST', url: '/api/session/list', cookie: undefined, authorization: undefined },
+    ])
   })
 })
-test('does not accept an unprotected API just because the login form is 200', async () => {
-  await withServer(200, base => assert.rejects(checkPairLogin(base), /401/))
+test('native root challenge does not excuse an unprotected API', { timeout: 5000 }, async () => {
+  await withServer({ apiStatus: 200 }, base => assert.rejects(checkPairLogin(base), /protected API.*401/))
 })
-test('native authentication stays valid when the independently managed Better package is absent', async () => {
-  await withServer(401, async base => {
-    assert.deepEqual(await checkPairLogin(base), { passwordForm: false, anonymousApiStatus: 401 })
-  }, 401)
+test('removed password form is not a native authentication challenge', { timeout: 5000 }, async () => {
+  await withServer({ indexStatus: 200, indexBody: '<form><input name="password" type="password"></form>' },
+    base => assert.rejects(checkPairLogin(base), /native DSH root.*401/))
 })
-test('native root challenge does not excuse an unprotected API', async () => {
-  await withServer(200, base => assert.rejects(checkPairLogin(base), /401/), 401)
-})
+for (const status of [200, 403, 404, 500]) {
+  test(`rejects root status ${status} instead of a native challenge`, { timeout: 5000 }, async () => {
+    await withServer({ indexStatus: status }, base => assert.rejects(checkPairLogin(base), /native DSH root.*401/))
+  })
+}
+for (const target of ['root', 'API']) {
+  test(`does not follow a ${target} redirect into an unrelated 401`, { timeout: 5000 }, async () => {
+    const statuses = target === 'root' ? { indexStatus: 302 } : { apiStatus: 302 }
+    await withServer({ ...statuses, redirectPath: '/challenge' }, async (base, requests) => {
+      await assert.rejects(checkPairLogin(base), /401/)
+      assert.ok(requests.every(request => request.url !== '/challenge'))
+    })
+  })
+}

@@ -109,8 +109,10 @@ function writeText(res: WorldResponse, status: number, body: string): void {
 export interface ForwardOptions {
   /** The addressed world's gateway instance. */
   gateway: CarrierGatewayFace
-  /** The addressed world's owner browser Peer (0.2.1 invocation identity). */
+  /** Destination-owned caller Peer. */
   peer?: unknown
+  /** Credential lifetime, rechecked after asynchronous body buffering. */
+  admissionSignal?: AbortSignal
   /** World key addressing the world's published `/api` fetch handler. */
   label: string
   /** URL prefix this carrier strips before the world sees the request (`/omp`, `/hub`). */
@@ -134,7 +136,7 @@ const forwardsFetchMethod = (req: WorldRequest): boolean => {
  * browser-auth gate is never consulted (a different tree, a different secret).
  */
 export async function forwardWorldFetch(
-  options: { label: string; mountPath: string },
+  options: { label: string; mountPath: string; peer?: unknown },
   req: WorldRequest,
   res: WorldResponse,
 ): Promise<void> {
@@ -171,7 +173,7 @@ export async function forwardWorldFetch(
       new URL(stripLabelFromUrl(req.url, options.mountPath), 'http://dsh.internal'),
       { method, headers, signal: abort.signal },
     )
-    const response = await worldFetch.fetch(request)
+    const response = await worldFetch.fetch(request, options.peer)
     res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
     headersSent = true
     if (response.body === null) {
@@ -236,6 +238,10 @@ export async function forwardApiCall(options: ForwardOptions, req: WorldRequest,
       throw error
     }
     rpcId = envelope.rpcId
+    if (options.admissionSignal?.aborted) {
+      writeJson(res, 200, serverResult(rpcId, { ok: false, error: { code: 'gateway/peer-disposed', message: 'the calling Peer has been disposed' } }))
+      return
+    }
     const controller = new AbortController()
     const result = await options.gateway.dispatchRpc(envelope.method, envelope.payload, controller.signal, options.peer)
     // The gateway already returns a Result (`{ok:true,value}` | `{ok:false,error}`),

@@ -1,40 +1,7 @@
-// Row gate (native-ui-fusion Task 5, retuned 2026-09-27): the formal surface
-// of the fusion row's on/off, on top of the gate built into
-// fusion-transport.ts. The gate is ROW COMPOSITION — no environment variable.
-//
-// The two halves that must never disagree (spec §5 双半边):
-//   - server half: ONE `webserver/index-inject` listener pushing the
-//     transport script AND the `__SUPERD_UI_FUSION__` baked global — or,
-//     when the row is off, NOTHING at all (评审 §5: 多一个 script 标签都不该有);
-//   - client half: the Hub UI switch surfaces' fusion branch (T-B: the
-//     sole switch surface since the sidebar-bottom RuntimeSeat retirement)
-//     reading `__SUPERD_UI_FUSION__ === true` off the delivered client bundle.
-//
-// Faces pinned here, per the brief's Step 1:
-//   1. the page-global contract and the row-config default (composed → on,
-//      explicit row config wins — the web-trust formalization shape);
-//   2. the 双半边 name contract against the DELIVERED composite client bundle
-//      (super-dsh/client/index.js — the tracked artifact consumers load; the
-//      ctx0-client-row precedent of pinning the delivered face);
-//   3. world discipline: world mounts never carry a fusion row or the flag
-//      global (world pages keep the real hyperlinks);
-//   4. row OFF (explicit `enabled: false`) on the SERVED ctx0 index
-//      (in-process boot replica, the ctx0-client-row recipe): zero fusion
-//      rows — the equivalence bar, ruled to cover fusion INJECTIONS only (the
-//      bare-name `super-dsh` client-half composition row is not gated and not
-//      part of the bar). T-E closeout: OFF = NO foreign entry at all; the Hub
-//      rows degrade client-side (inert + hint, never dead hrefs — pinned at
-//      the delivered artifact);
-//   5. row ON (the shipped default, no overlay) on the SERVED index:
-//      web-trust row first, the fusion pair (transport script + flag global)
-//      after it, adjacent and last among the super-dsh rows — the served-order
-//      pin Task 3's review deferred here (no daemons: both replicas boot
-//      in-process, port 0).
-//
-// Env hygiene BEFORE any dist import: the defaults bake at module load (the
-// web-trust default-derivation shape), so this file fixes the env FIRST and
-// imports the dist modules dynamically — one-shot per process, which is
-// exactly how a launcher boot bakes them.
+// Fusion row composition is independent of Better Dash and its retired trust
+// bootstrap. The native resource read below checks HTML composition only;
+// HTTP/WS admission is covered by native carrier wire tests.
+// Both injections share a gate, are adjacent, and retain fusion's own transport.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -112,12 +79,11 @@ function ctx0Home(extraProfileRows) {
   mkdirSync(join(profile, 'node_modules'), { recursive: true })
   // Source-backed injection fixture; tarball consumer registration is tested separately.
   symlinkSync(LINE, join(profile, 'node_modules', 'super-dsh'), 'dir')
-  symlinkSync(join(LINE, '..', 'better-dsh'), join(profile, 'node_modules', 'better-dsh'), 'dir')
   writeFileSync(join(profile, 'index.html'), '<!doctype html><html><head></head><body></body></html>\n')
   writeFileSync(join(profile, 'package.json'), JSON.stringify({
     name: 'ctx0-replica',
     private: true,
-    dsh: { profile: { bundles: ['better-dsh', 'super-dsh'] } },
+    dsh: { profile: { bundles: ['super-dsh'] } },
   }) + '\n')
   writeFileSync(join(profile, 'cordis.patch.yml'), [
     '# Minimal ctx0 web face: the upstream rows inserted directly (the replica',
@@ -174,16 +140,9 @@ async function servedCtx0Index(extraProfileRows) {
   })
   const ctx = await boot('superd-flag', join(profile, 'cordis.yml'), patches, () => { })
   try {
-    const port = ctx.webServer.port
-    const r0 = await fetch(`http://127.0.0.1:${port}/`, {
-      method: 'POST', redirect: 'manual',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ password: 'admin' }),
-    })
-    assert.equal(r0.status, 303, 'Better Dash password entry accepts login')
-    const cookie = (r0.headers.get('set-cookie') ?? '').split(';')[0]
-    assert.ok(cookie.length > 0, 'ctx0 auth cookie minted')
-    const index = await fetch(`http://127.0.0.1:${port}/`, { headers: { cookie } })
+    // Explicit in-process admission: composition assertions, not browser auth.
+    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    const index = await ctx.webServer.readResource(new Request(ctx.webServer.getOrigin() + '/'), peer)
     assert.equal(index.status, 200)
     return await index.text()
   } finally {
@@ -211,10 +170,9 @@ test('row off (explicit `enabled: false`): the served ctx0 index carries zero fu
   // The bar: NO fusion script, NO flag global — not even one extra script tag.
   assert.ok(!html.includes(FUSION_FLAG_GLOBAL), 'no __SUPERD_UI_FUSION__ anywhere on the served page')
   assert.ok(!html.includes('__SUPERD_UI_STATE__'), 'no fusion transport script (its atom marker) anywhere')
-  // Controls: the emission path itself is intact — the page still carries the
-  // trust row (same listener family) and the boot graph, so the absence above
-  // is the gate and not a broken replica.
-  assert.ok(html.includes('__DSH_TRANSPORT__'), 'the web-trust row is still served')
+  // Control: graph emission is intact, but the retired Better transport bootstrap
+  // is not composed (the fixture installs Super alone).
+  assert.ok(!html.includes('__DSH_TRANSPORT__'), 'flag-off page has no transport bootstrap')
   assert.ok(html.includes('__DSH_BOOT__'), 'the composition graph is still served')
   // The native face is fully functional: the Hub UI client row composes
   // regardless of the flag (the bare-name row is not gated) — flag-off
@@ -253,26 +211,20 @@ test('flag off Hub rows: the delivered client half ships the hint and zero hrefs
   )
 })
 
-// ---- 5. row ON (the shipped default): web-trust first, fusion pair last ----
+// ---- 5. row ON: independent fusion ownership, adjacent pair ----------------
 
-test('row on (shipped default, no overlay): trust script, then the adjacent fusion pair, last among the super-dsh rows', async () => {
+test('row on (shipped default, no Better): fusion owns transport and emits its adjacent flag', async () => {
   // The operator face: the composite patch composes the row with no config, so
   // the fused surface is what ships. A deployment that wants it off restates
   // the row (整行重述 — same id, same name, the config key overridden whole)
   // or drops it from the composition; that face is pinned in test 4.
   const html = await servedCtx0Index([])
-  const trustAt = html.indexOf('__DSH_TRANSPORT__')
+  assert.ok(html.includes('__DSH_TRANSPORT__'), 'fusion retains its real transport ownership')
   const fusionAt = html.indexOf('__SUPERD_UI_STATE__')
   const flagAt = html.indexOf(`globalThis["${FUSION_FLAG_GLOBAL}"] = true`)
-  assert.ok(trustAt !== -1, 'the trust row is served')
   assert.ok(fusionAt !== -1, 'the fusion transport script is served')
   assert.ok(flagAt !== -1, 'the flag global is served in its rendered form')
-  // The served-order pin (spec §3.4, deferred from the Task 3 review):
-  // the trust verdict is evaluated BEFORE the fusion script could own
-  // __DSH_TRANSPORT__, and the flag global lands with the script — last
-  // among the super-dsh contributed rows.
-  assert.ok(trustAt < fusionAt, 'web-trust comes before the fusion script')
-  assert.ok(fusionAt < flagAt, 'the fusion rows follow web-trust, flag global last')
+  assert.ok(fusionAt < flagAt, 'flag global follows the fusion script')
   // Adjacency: no other script row opens between the fusion script and its
   // flag global — ONE gated listener pushed both halves together.
   const between = html.slice(fusionAt, flagAt)

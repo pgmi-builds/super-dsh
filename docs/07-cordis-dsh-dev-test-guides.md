@@ -105,7 +105,7 @@ npm 可能在返回成功后提示 `Your package is being processed`，此时公
 - **LAN 测试依赖**：launcher 必须找到可执行的 socat，依次使用 `SUPERD_SOCAT_BIN`、PATH 中的 `socat`、本仓 `.scratch/socat-runtime/usr/bin/socat`；缺失则报错退出。4999 也保留 LAN relay，供直接内网访问。收尾同时停止测试 DSH、LAN relay 和该口的只读双包 registry；不通过 Better/Super patch 放宽宿主监听。
 - **访问 authority（2026-10-09 user 裁决）**：每个测试口的 systemd CLI 默认 `--trusted-host <本机主IP>:<测试口>`；仅 4999 再声明 `--trusted-host test.pc.internal.test`，`SUPERD_TEST_TRUSTED_HOSTS` 只追加其它入口。生产 PC / dev3 各声明自己的 `dsh.<machine>.internal.test`。对应 Caddy 保留 Host/Origin 原样转发，取消旧 header 改写；flags 在 Better 缺席时仍支持原生信任检查，认证及监听 bind 仍是独立机制。
 - **对外 URL（2026-10-09 user 补充）**：有实际域名入口的部署同时传官方 `--public-url`：生产 PC / dev3 分别使用 `https://dsh.pc.internal.test` / `https://dsh.dev3.internal.test`，4999 使用 `https://test.pc.internal.test`。测试 launcher 的 `SUPERD_TEST_PUBLIC_URL` 可声明其它 canonical URL；额外 trusted authority 不自动变成对外地址。此 flag 影响启动链接、Agent Web 上下文及 `DSH_WEB_URL`，不改变信任、认证和 bind。
-- webserver 的 `host` config 接受且仅接受 `127.0.0.1` / `0.0.0.0` 字面量并按值直接 bind（0.1.x 时代的「启动硬拒 0.0.0.0」RCE 门在现基线已不存在；对非本机 Host 的防护改由 connection 的 trustedHosts fence 承担，而独立 Better Dash 的 `dashr-web-trust` 以 `trustAllHosts: true` 把它收敛为**认证唯一门**——cookie 不过仍然 401）。
+- **原生来源策略（2026-11-27 user 裁决）**：Better 的 WebTrust 与 web-password 均已退休；原生认证之外，connection 的 Host/Origin fence 必须保持生效。部署通过官方 `--trusted-host` 精确声明本部署使用的域名（不得 wildcard / 后缀放行），LAN 入口按 `IP:port` 声明；不得借插件跳过来源检查或注入 `ownsHost`。原生无端口条目精确匹配域名、允许该域名不同端口；需要精确端口时显式写 `host:port`。HTTP loopback 后的 HTTPS 代理须保留 Host/Origin，勿凭外层 TLS 盲填 `:443`。
 - **永不触碰 3080（Dash Agent prod）/ 3081（omp-web prod）**；prod 3080 的重启只凭 user 明确下令。
 
 ### 3.2 test home：复用，不换场（2026-09-27 user 裁决）
@@ -117,19 +117,17 @@ npm 可能在返回成功后提示 `Your package is being processed`，此时公
 - **绝不触碰 `~/.dsh`、`~/.superd`（prod home）**。该红线由 **launcher 强制**（`test/start-4999.sh` 拒绝 `.tests` 之外的 home），业务代码零守卫。
 - **ground 0 对照（prod ↔ 测试）**：prod 的物理 `@deepseek-ai/*` 节点在全局安装（`~/.local`）；逻辑包树 ground 0 = `~/.dsh/profiles/<name>`——dsh web app 入口从此解析。测试与此同构：**repo checkout build 扮「全局」**（= installation anchor），`<test-home>/profiles/<name>`（如 `superd-pub`）= ground 0——整包 tarball **物理**装在这里（`dsh plugin add` 同形），harness 导入经 launcher 进程内表重定向到 anchor（§5.3）；世界树由 `provisionWorldProfile` 按生产形状自备。测试代码不自带 farm 投影。
 
-### 3.3 认证：seed 持久 + cookie 30 天，不搞 token 仪式（2026-09-27 user 裁决）
+### 3.3 认证：使用原生登录，保留测试 seed 与已有 cookie
 
-机制（⚠ upstream 实证：`packages/client/connection/src/browser-auth.ts` + `packages/credentials/credentials-local`）：
+2026-11-26 user 裁决：移除 Better Dash 的密码子插件，登录交回原生 DSH。alpha.2 使用原生 Token/登录链接、QR 与 owner 批准的浏览器配对；不复制登录页，不再提供默认 `admin` 密码。
 
-- 浏览器会话认证的**签名 secret（seed，32B）** = credentials 文档里 `client-connection/browser-session` 记录的 `payload.secret`，owner-only 600。**2026-10-04 user 裁决：seed 不再是「每 home 一份」，而是全机测试线共用一份**——`/home/u1/workspaces/.dsh-test-credentials.yaml`（可用 `DSH_TEST_CREDENTIALS` 覆盖）。原因：cookie 名与签名只取决于 **authority + seed**，而 499x 端口无主、任何 rig 都可能接管 4999；每 home 一份 seed 意味着每次换 rig 接管，用户手里那个 `test.pc.internal.test` 的 cookie 就被另一个 secret 判为无效，得重走 token。启动脚本做法：给 upstream 的 `credentials` 行（`@deepseek-ai/dsh-credentials-local`，schema 有 `path`）套一行 profile patch 指到共用文件；该文件不存在时先由本 home 自己的旧文档播种（所以采纳这个约定**不会**让用户已持有的 cookie 失效）。**跨仓纪律**：姊妹仓的 launcher 指同一个 path 即自动同源（dashr `.test/home` 与本仓 `.tests/superd` 本就是同一个 secret）。
-- 浏览器 cookie = `v1.<payload>.<HMAC-SHA256(seed, payload)>`，payload 含 `{authority, issuedAt, expiresAt}`；有效期 = `connection.cookieMaxAgeDays`（schema 默认 **30 天**）；cookie 名绑定 authority（Host 头）——同一 seed 下，不同访问 authority（Caddy 域名 vs `LAN-IP:port`）各铸各的 cookie；反过来，同名同 authority 的 cookie 只要 seed 相同就到处都认（这正是共用 seed 的依据）。
-- URL 里的 `?token=<launch token>` 是 **per-boot 进程内随机值**（`PROCESS_LAUNCH_TOKENS`，WeakMap），原生未替换的登录入口用它首次铸 cookie。2026-10-07 联合线启用了 Better Dash 的密码页，`/` 不再以 native token 铸 cookie；新客户端使用密码页，已有 cookie 继续有效。
+- 启动 Token 是进程内随机值；首次登录通过原生入口换取 cookie，Token 不等于持久签名密钥。不要把带 Token 的 URL 写入报告或提交记录。
+- Token cookie 的签名记录为 `client-connection/browser-session`；Remote cookie 使用独立的 `client-remote-connection/browser-session`。保留测试 credential seed，不删除或重建现有测试 home。launcher 继续通过原生 credentials 行指定受控测试文件，`DSH_TEST_CREDENTIALS` 只覆盖测试 seed 路径。
+- 已签发的有效 cookie 可跨进程重启继续使用，直至过期或签名密钥/签名 audience 改变。默认期限 30 天；authority/监听 origin 和浏览器 cookie scope 仍限制使用范围。共享测试 seed 不是跨域 SSO，也不是生产密钥同步要求。
+- 新浏览器或过期 cookie 使用原生 Token/链接、QR 或配对登录；配对状态/邀请属于进程生命周期，重启后不能把旧邀请当作仍有效。
 
-**纪律**：
+**纪律**：保留测试 home、credential seed 与既有 cookie；不为换被测版本重注 cookie，不读取或复制生产 credential 文件；访问 URL 中的 Token 必须脱敏。
 
-1. **重启测试线、换 rig 接管同一端口，都不需要重注 cookie**——旧 cookie 只要还在 30 天窗口内、authority 没变、共用 seed 文件没被删，就直接过认证。`start-4999.sh` 在共用 seed 已存在时明说这一点，并输出密码页的无 token URL。⚠ 实测（2026-10-04）：同一个 cookie、同一个 home，只把 seed 源从共用文件换回该 home 自己的 `.credentials.yaml`（secret 不同）→ **401**；换回共用文件 → **200**。
-2. 需要重新登录的只有三种情况：**共用 seed 文件**被删/换（重生成）、换了访问 authority、cookie 过 30 天窗口。当前联合线使用密码页；仍保留原生门的其他 profile 才使用 token。
-3. 换被测版本、重启 daemon、重建 profile **都不影响** seed 与既有 cookie。
 
 ### 3.4 种子（入库、可重生成）与运行 home（gitignored）分离
 
@@ -233,7 +231,7 @@ npm 可能在返回成功后提示 `Your package is being processed`，此时公
 > 2026-09-24 user 裁决：测试线必须「看到被测者看到的世界」，否则测的是别的东西。三条：
 
 1. **provider keys（2026-10-10 测试隔离修订，替代旧生产文件复制规则）**：复用 `$DSH_HOME/.env`；仅当缺失时从显式 `SUPERD_TEST_ENV_FILE` 测试文件播种，二者均无则 fail-loud。launcher 不读取生产 home。文件权限为 0600，不打印内容。禁止空 API-key 环境变量透传：继承层的已设置空串会挡住 home `.env`。现有测试凭据不得在重启时被覆盖。 `SUPERD_TEST_BIN_DIR` 可为本轮夹具提供透明 native SSH host-trust wrapper；仅添加官方 host-trust 参数并 exec 真 `/usr/bin/ssh`，禁止替代路由/传输/取消行为或写全局 SSH 配置。
-2. **原生 Web 策略（2026-10-09 user 修订）**：Better 不替换 WebServer，也不修改监听地址；`dashr-web-trust` 仍通过公开事件提供认证及 browser ownership 策略。launcher 使用官方 `--host 127.0.0.1`、`--port` 和独立 LAN relay；systemd CLI 声明本机主 IP 加测试端口，仅 4999 再声明 `test.pc.internal.test`，并传递相应 `--public-url`。`SUPERD_TEST_TRUSTED_HOSTS` 可追加访问 authority。独立关闭或卸载 Better 后，原生认证及 CLI 的 trusted-host 声明仍生效；生产域名由既有 Caddy 代理到 loopback。
+2. **原生 Web 策略（2026-11-27 user 修订）**：Better 不替换 WebServer、不提供认证/来源绕过或远程页面 ownership 注入。launcher 使用官方 `--host 127.0.0.1`、`--port` 和独立 LAN relay，并通过 `native-web-args.mjs` 仅声明本机 `IP:port`、本部署 public URL 的精确域名以及显式追加的 `SUPERD_TEST_TRUSTED_HOSTS`；冲突 public URL / WAN host 与 wildcard 条目须 fail-loud。`SUPERD_TEST_NODE_BIN` 可选择满足当前 DSH engine 的隔离 Node；构建、安装、managed unit 的 PATH 均使用同一解释器目录。原生 Token/QR/设备配对负责认证，Host/Origin fence 独立生效；生产配置变更仍须单次授权。
 3. **环境自身觉察**：agent 会话 env 自带 `DSH_HOME=~/.dsh`（跑在 prod dsh.service 里）——任何「我看到的环境变量」都是 **prod instance 的**，不是测试线的；拉线脚本必须显式设置全部 env（`DSH_HOME` / `SUPERD_DSH_ANCHOR` / `SUPERD_KEEP` / `PATH` / `UnsetEnvironment`），不依赖继承。
 
 ---
@@ -261,7 +259,7 @@ npm 可能在返回成功后提示 `Your package is being processed`，此时公
 
 ### 8.2 dev3 review transport
 
-当前dev3测试服务4998宽绑定，但现有UFW未开放此公网端口。目标机实际安装/模型验证走SSH访问原生服务。浏览器review可用独立测试SSH转发unit `superd-4996-dev3-review`，从PC4996转发到dev3的127.0.0.1:4998；它访问同一交付物、profile与CLI，原生密码/cookie认证继续生效。该入口不修改目标防火墙或Caddy，也不提供替代bundle/peer解析。具体本轮URL和已核验边界见 `docs/test-reports/2026-10-08-monorepo-030.md`。review结束停止该unit即可；本机4999与4997消费者各自保持。
+历史 dev3 4998 review 曾因目标 UFW 未开放公网端口而使用独立测试 SSH 转发 unit `superd-4996-dev3-review`，从 PC 4996 转发至 dev3 的 127.0.0.1:4998。它应访问同一交付物、profile 与 CLI，保留原生 DSH 认证；不修改目标防火墙或 Caddy，也不提供替代 bundle/peer 解析。使用前检查本轮测试线现状，不把历史端口状态当作现状。review 结束停止该 unit；测试消费者保持运行以供验收。
 
 ## 9. 合仓后的上游 alignment
 

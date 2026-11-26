@@ -23,12 +23,23 @@
  */
 import { loadProfile, boot, composeEntries, createRuntimeResolution, type ProfileContext, type RuntimeResolution } from '@deepseek-ai/dsh-app-boot'
 import { provideCmdline } from '@deepseek-ai/dsh-cmdline'
-import { dump } from 'js-yaml'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import * as IncludeYaml from '@deepseek-ai/cordis-plugin-include'
+import * as yaml from 'js-yaml'
 import { existsSync, writeFileSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { superdTrustedHosts } from './world-mount.js'
 import { widenWorldResolution } from './world-resolution.js'
+
+/** Preserve the composing host's official YAML dialect across supported APIs. */
+export function stringifyWorldEntries(entries: unknown): string {
+  const native = IncludeYaml as unknown as {
+    stringifyEntryYaml?: (entries: unknown, options: { lineWidth: number }) => string
+    entryListSchema?: yaml.Schema
+  }
+  if (typeof native.stringifyEntryYaml === 'function') return native.stringifyEntryYaml(entries, { lineWidth: -1 })
+  if (native.entryListSchema !== undefined) return yaml.dump(entries, { schema: native.entryListSchema, lineWidth: -1, noRefs: true })
+  throw new Error('spawn-world: host Include exposes no supported native YAML serializer')
+}
 
 /**
  * The host (ctx0) surface spawnWorld needs: cordis `ctx.get`, which locates
@@ -216,7 +227,7 @@ export async function spawnWorld(opts: SpawnWorldOptions) {
   const composed = composeEntries(profile.layers.map((l) => l.patches).concat([profile.patches, ...(opts.extraPatches ?? [])]), () => {})
   writeFileSync(
     join(profile.dir, 'cordis.yml'),
-    dump(composed, { schema: entryListSchema, noRefs: true, lineWidth: -1 }) + '\n',
+    stringifyWorldEntries(composed),
   )
   const patches: Parameters<typeof boot>[2] = []
   if (process.env.SUPERD_TRACE === '1') {
@@ -317,7 +328,7 @@ export async function spawnWorld(opts: SpawnWorldOptions) {
     // provider row pends on `waiting for service: settings`. This also arms
     // the row-admission compatibility preflight inside world trees (it no-ops
     // without a profileContext, which would leave world rows unjudged).
-    ctx.provide('profileContext', {
+    const worldProfileContext = {
       name: opts.appName,
       dir: profile.dir,
       patchPath: profile.patchPath,
@@ -325,9 +336,15 @@ export async function spawnWorld(opts: SpawnWorldOptions) {
       cwd: process.cwd(),
       home: opts.home,
       startedBundles: profile.layers.map((l) => l.packageName),
-      overlays: profile.patches,
+      // All bundle/profile/spawn patches are already materialized in cordis.yml.
+      // There are no argv overlay files to reread or replay on this child root.
+      overlayPaths: [],
+      // rc.3 reads parsed overlays directly (`...context.overlays`). Keep its
+      // documented empty input too; alpha2 consumes only overlayPaths.
+      overlays: [],
       telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED,
-    })
+    }
+    ctx.provide('profileContext', worldProfileContext)
   })
   fiber = ctxW.fiber
   // Launcher parity: commit readiness only when the world tree actually

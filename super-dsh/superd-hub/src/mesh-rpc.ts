@@ -28,7 +28,7 @@
  *        op:'tokenUrl' + {origin}          → `{tokenUrl}` — the caller's
  *                                           origin tokenized with the process's
  *                                           live launch token via the connection
- *                                           face's public `authenticatedUrl`
+ *                                           public `webserver/entry-url` event
  *                                           (spec hub-roster-identity §3); the
  *                                           GET projection still carries no secret
  *        otherwise `{name, tokenUrl}` → pairMachine → 201 `{machine}`;
@@ -57,6 +57,7 @@ import { type A2aIngest } from './a2a-ingest.js'
 import { A2A_ENDPOINT_PATH, A2A_OUTBOX_PATH, A2A_WIRE_VERSION, decodeA2aWireFrame } from './a2a-wire.js'
 import type { A2aLogFn } from './a2a-log.js'
 import { EXEC_API_BASE, parseOneShotExecBody, runOneShotExec } from './exec.js'
+import { pairingTokenUrl } from './pairing-auth.js'
 
 /** The shared-channel Fetch route path this API owns. */
 export const MESH_API_BASE = '/api/superd/machines'
@@ -66,7 +67,7 @@ export const MESH_API_BASE = '/api/superd/machines'
  *  (gateway.ts passes `resolveDshHome()` at registration time); this module
  *  stays free of home-resolution logic. `tokenUrlOf` tokenizes an origin with
  *  the process's live launch token — built from the connection face's
- *  `authenticatedUrl` at registration; tests inject a fake (and may omit it
+ *  public entry-url event at registration; tests inject a fake (and may omit it
  *  to pin the missing-face 400). */
 export interface MeshDeps {
   home: string
@@ -197,7 +198,7 @@ function handleList(deps: MeshDeps): Response {
 /**
  * Validate a token-url request origin: an absolute host-bearing URL that is ONLY
  * an origin — no path, query, hash, or credentials. The pairing URL a user
- * copies must address the server root (`authorizeIndex` answers `/` only),
+ * copies must address the native launch-token exchange at the server root,
  * and anything beyond the origin would smuggle parts the mint would overwrite
  * or drop anyway.
  * @param origin - the client-supplied origin (trim before calling).
@@ -227,9 +228,13 @@ function handleTokenUrl(body: Record<string, unknown>, deps: MeshDeps): Response
   const parsed = parsePairingOrigin(raw)
   if (!parsed.ok) return json(400, { error: parsed.error })
   if (deps.tokenUrlOf === undefined) {
-    return json(400, { error: 'mesh-api: the host connection face exposes no authenticatedUrl — this hub cannot mint pairing URLs' })
+    return json(400, { error: 'mesh-api: no unambiguous native launch-token entry is available for machine pairing' })
   }
-  return json(200, { tokenUrl: deps.tokenUrlOf(parsed.origin) })
+  try {
+    return json(200, { tokenUrl: deps.tokenUrlOf(parsed.origin) })
+  } catch {
+    return json(400, { error: 'mesh-api: no unambiguous native launch-token entry is available for machine pairing' })
+  }
 }
 
 /**
@@ -254,9 +259,13 @@ function buildMutual(request: Request, deps: MeshDeps, pageOrigin?: unknown): Mu
   const origin = parsed.origin
   const port = new URL(origin).port
   const name = hostname()
-  return {
-    selfTokenUrl: deps.tokenUrlOf(origin),
-    selfName: port === '' ? name : `${name}:${port}`,
+  try {
+    return {
+      selfTokenUrl: deps.tokenUrlOf(origin),
+      selfName: port === '' ? name : `${name}:${port}`,
+    }
+  } catch {
+    return undefined
   }
 }
 
@@ -332,25 +341,21 @@ function handleRemove(request: Request, deps: MeshDeps): Response {
  * Register the mesh-machines API on the shared `/api` connection channel
  * (behind the standard browser-trust + auth fence). No-op when the
  * `connection` service is absent (e.g. fake-ctx unit tests). The connection
- * face also backs the `tokenUrl` op: its public `authenticatedUrl` is the
- * ONLY sanctioned way to attach the process's live launch token (spec
- * hub-roster-identity §3 — the token is random per process, never derived
- * from the stored credential seed).
+ * Machine launch-token URLs are collected through the public webserver entry
+ * event. Native browser pairing/seed phrases are not machine credentials.
  */
 export function registerMeshRpc(ctx: Context, deps: MeshDeps): void {
   ctx.inject(['connection'], (connCtx) => {
     const connection = Reflect.get(connCtx, 'connection') as {
       fetch?: ConnectionFetchFace
-      authenticatedUrl?: (baseUrl: string) => string
     } | undefined
     const fetchFace = connection?.fetch
     if (connection === undefined || fetchFace === undefined) return // connection not actually present (test ctx)
-    // Bound method capture: `authenticatedUrl` reads the process's launch
-    // token off `this`, so the closure must keep the face as receiver.
-    const authenticatedUrl = typeof connection.authenticatedUrl === 'function'
-      ? connection.authenticatedUrl.bind(connection)
-      : undefined
-    const tokenUrlOf = authenticatedUrl === undefined ? undefined : (origin: string) => authenticatedUrl(origin)
+    const tokenUrlOf = (origin: string): string => {
+      const url = pairingTokenUrl(connCtx, origin)
+      if (url === undefined) throw new Error('mesh-api: no unambiguous native launch-token entry is available for machine pairing')
+      return url
+    }
     connCtx.effect(() => fetchFace.register({
       path: MESH_API_BASE,
       methods: [...ROUTE_METHODS],

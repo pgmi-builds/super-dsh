@@ -39,8 +39,6 @@ export default defineConfig({
     'src/url-schemes/index.ts',
     'src/failover/index.ts',
     'src/compaction/index.ts',
-    'src/web-trust.ts',
-    'src/web-password.ts',
     'src/welcome-notice.ts',
     'src/mobile/plugin.ts',
     'src/remote/plugin.ts',
@@ -72,7 +70,7 @@ export default defineConfig({
   format: 'esm',
   // Reproducible builds (2026-10-17): the default chunk name "[name]-[hash]"
   // is NOT content-stable on the dts side (rolldown-plugin-dts inherits it),
-  // so every clean rebuild emitted differently-named web-trust-<hash>.d.ts
+  // so every clean rebuild emitted differently-named shared declaration
   // chunks and no two tarballs matched. Plain [name] chunk names for both JS
   // and d.ts + clean output make pack byte-reproducible.
   clean: true,

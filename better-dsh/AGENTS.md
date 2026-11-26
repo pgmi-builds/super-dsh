@@ -4,7 +4,7 @@
 
 - 独立 npm 包 `better-dsh`，增强原生 DSH 的工具、REPL、URL schemes、客户端体验和 Web 策略；不引入 Foreign Agent Hub。两包彻底独立（2026-11-02 user 裁决，ADR 0016）：Super 不安装本包，用户自己分别安装；两包无 npm 依赖边，不维护第二份原生组件。本包是模型侧 `remote`/`remote_transfer` 工具的唯一交付方；两包同装时本包的 remote 工具自动检测 Super hub 并列为 `hub:<m4>` target。
 - `cordis.patch.yml` 是本包的组合正本；保留独立消费者视角。大包额外改动在 Super Dash 自己的 YAML 层表达。
-- WebTrust、密码页、credential onboarding、welcome notice 在此实现；原生 WebServer / HMR 保留上游，欢迎层通过官方客户端 slot 与生命周期接入；dev WebMCP 的测试附加包在根 `dev-webmcp/`，不进入任何正式 tarball。
+- Mobile、credential onboarding、welcome notice 在此实现；Web 登录与连接准入完全使用原生 DSH，不再包含密码或 WebTrust 子插件、ownsHost 注入或 connection 行覆盖。部署时必须通过原生配置声明精确可信域名，通用发行包不携带全局域名策略。原生 WebServer / HMR 保留上游，欢迎层通过官方客户端 slot 与生命周期接入；dev WebMCP 的测试附加包在根 `dev-webmcp/`，不进入任何正式 tarball.
 - 宿主 import 使用 optional peer 与真实上游链接；零安装期下载/钩子。Python 在运行时发现并复用现有解释器，不自动安装或创建 venv；类型与运行时同源。
 - 根 `npm run pack` 总是先构建本包独立 tarball；Super Dash 不携带本包物理文件或 dependency 声明，也不安装本包（companion 已移除）。根 `npm run version:release -- <version>` 同步两包；不得仅改本包版本。两个包都使用同一普通 npm pack 流程。
 - `scripts/copy-docs.mjs` 按根 `docs/package-catalog.json` 生成包内文档副本；新增共享/原生资料应更新清单。根资料不因发包被改写；Hub 专属资料不进入小包。

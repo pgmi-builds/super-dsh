@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { nativeServer } from './native-server.mjs'
+import { REMOTE_JOB_PATH } from '../dist/remote-job-rpc.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,32 +13,31 @@ import { Readable } from 'node:stream'
 
 async function peer(t, { cwd } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'hub-provider-'))
-  let upgrades = 0, posts = 0, handler, lastExec
+  let upgrades = 0, posts = 0, lastExec
   const executor = createRemoteJobExecutor()
-  const http = createServer(async (req, res) => {
-    assert.equal(req.headers.cookie, 'paired=fixture')
-    const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
-    const input = JSON.parse(Buffer.concat(chunks))
-    if (input.op === 'start') posts++
-    if (cwd !== undefined && input.input) input.input.cwd = cwd
-    const abort = new AbortController()
-    res.on('close', () => { if (!res.writableFinished) abort.abort() })
-    const response = await executor.handle(new Request('http://peer' + req.url, { method: req.method, headers: req.headers, body: JSON.stringify(input), signal: abort.signal }))
-    res.writeHead(response.status, Object.fromEntries(response.headers))
-    Readable.fromWeb(response.body).pipe(res)
-  })
-  const off = await registerPtyExecutor({ registerUpgrade(route) { handler = route.handler; return () => { handler = undefined } } }, {
-    authorize(req) { assert.equal(req.headers.cookie, 'paired=fixture'); upgrades++; return true },
-  })
-  http.on('upgrade', (req, socket, head) => handler?.(req, socket, head))
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  const row = { id: 'peer', name: 'paired-only-no-ssh', origin: `http://127.0.0.1:${http.address().port}`, enabled: true, addedAt: Date.now(), cookie: 'paired=fixture' }
+  const wire = await nativeServer(async server => {
+    const off = server.register({ kind: 'exact', path: REMOTE_JOB_PATH, auth: 'required', handler: async (req, res, admitted) => {
+      assert.equal(admitted.principal.kind, 'owner')
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const input = JSON.parse(Buffer.concat(chunks))
+      if (input.op === 'start') posts++
+      if (cwd !== undefined && input.input) input.input.cwd = cwd
+      const abort = new AbortController()
+      res.on('close', () => { if (!res.writableFinished) abort.abort() })
+      const response = await executor.handle(new Request('http://peer' + req.url, { method: req.method, headers: req.headers, body: JSON.stringify(input), signal: abort.signal }))
+      res.writeHead(response.status, Object.fromEntries(response.headers))
+      Readable.fromWeb(response.body).pipe(res)
+    } })
+    const offPty = await registerPtyExecutor(server, {})
+    return async () => { await offPty(); off() }
+  }, { onAuthenticate(request) { if (request.transport === 'upgrade') upgrades++ } })
+  const row = { id: 'peer', name: 'paired-only-no-ssh', origin: wire.origin, enabled: true, addedAt: Date.now(), cookie: wire.cookie }
   ensureSelf(home, 'origin')
   upsertRemote(home, row)
   const provider = createHubRemoteTransport(home)
   const execFace = createHubExec(home)
-  t.after(async () => { await provider.dispose(); await execFace.dispose(); await executor.dispose(); off(); await new Promise(resolve => http.close(resolve)); rmSync(home, { recursive: true, force: true }) })
+  t.after(async () => { await provider.dispose(); await execFace.dispose(); await executor.dispose(); await wire.close(); rmSync(home, { recursive: true, force: true }) })
   return { home, row, provider, face: execFace.face, exec: execFace, counts: () => ({ upgrades, posts }), lastExec: () => lastExec }
 }
 

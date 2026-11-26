@@ -26,8 +26,8 @@
  *
  * Since the plugins-page component split (spec
  * docs/specs/plugins-page-components/spec.md) this row is the CORE of a
- * six-row bundle: url-schemes, failover, compaction-tuning, web-trust, and
- * mobile each mount as their own composition row (their own subpath export,
+ * component bundle: url-schemes, failover, compaction-tuning, remote, welcome,
+ * and mobile each mount as their own composition row (their own subpath export,
  * one toggleable component on the native Plugins page). This row shares no
  * inject edge with them; the one cross-row ordering constraint — the
  * inherited-surface capture must precede the wire mask's restrict — is

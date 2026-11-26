@@ -1,6 +1,6 @@
 {
   "name": "better-dsh",
-  "version": "0.3.5-a",
+  "version": "0.3.6-a",
   "description": "Make your dsh ready for serious coding tasks. (Tools x Schemas)^REPL. `skill://`, `ctx://`, `agent://`, `dvc://`, `dsh://`, Python REPL, Context as Variables, cross compactions recallable, full context revive. `hash-edit`, `dvc://browser`, subagent as function, workflow as function.",
   "type": "module",
   "main": "lib/index.js",
@@ -26,10 +26,6 @@
       "types": "./lib/compaction/index.d.ts",
       "default": "./lib/compaction/index.js"
     },
-    "./web-trust": {
-      "types": "./lib/web-trust.d.ts",
-      "default": "./lib/web-trust.js"
-    },
     "./mobile": {
       "types": "./lib/mobile/plugin.d.ts",
       "default": "./lib/mobile/plugin.js"
@@ -41,10 +37,6 @@
     "./fs-aware-sandbox": {
       "types": "./lib/fs-aware/sandbox-plugin.d.ts",
       "default": "./lib/fs-aware/sandbox-plugin.js"
-    },
-    "./web-password": {
-      "types": "./lib/web-password.d.ts",
-      "default": "./lib/web-password.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
@@ -126,7 +118,6 @@
     "@deepseek-ai/dsh-code-runtime-worker-thread": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-command-compact": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-commands": ">=0.2.0-0 <1.0.0-0",
-    "@deepseek-ai/dsh-credentials": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-fs": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-fs-local": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-home-paths": ">=0.2.0-0 <1.0.0-0",
@@ -339,9 +330,6 @@
       "optional": true
     },
     "@deepseek-ai/dsh-commands": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-credentials": {
       "optional": true
     },
     "@deepseek-ai/dsh-host-webserver": {

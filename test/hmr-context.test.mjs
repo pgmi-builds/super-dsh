@@ -35,7 +35,8 @@ test('the native listener stays outside management transactions and can serve re
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   const listener = ctx.webServer
   let changes = 0
-  ctx.effect(() => listener.register({ kind: 'exact', path: '/mutate', async handler(_request, response) {
+  // This fixture tests HMR transaction boundaries, not private-route admission.
+  ctx.effect(() => listener.register({ kind: 'exact', path: '/mutate', auth: 'anonymous', async handler(_request, response) {
     try {
       const result = await hmr.runExclusive(async () => {
         const component = ctx.plugin({ apply() {} })

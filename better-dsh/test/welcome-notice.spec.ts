@@ -23,7 +23,7 @@ it('serves the welcome owner only while enabled, without changing native welcome
   writeFileSync(join(dir, 'cordis.patch.yml'), '[]\n'); writeFileSync(join(dir, 'cordis.yml'), '[]\n')
   const profile: ProfileContext = { name: 'test', dir, home, patchPath: join(dir, 'cordis.patch.yml'),
     installAnchor: resolve('../upstream/deepseek-harness/apps/cli/package.json'), cwd: home,
-    startedBundles: ['test-bundle'], overlays: [], telemetryDisabledEnv: undefined }
+    startedBundles: ['test-bundle'], overlayPaths: [], telemetryDisabledEnv: undefined }
   const ctx = await boot('test', join(dir, 'cordis.yml'), readProfilePatches('test', profile), ctx => {
     ctx.provide('profileContext', profile)
     Object.assign(ctx.loader.builtins, { editor: ConfigEditor, settings: Settings, general: General, welcome: Welcome })

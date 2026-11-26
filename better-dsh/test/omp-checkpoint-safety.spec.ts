@@ -188,7 +188,7 @@ describe('checkpoint safety and truthful outcomes', () => {
     const profileDir = join(home, 'profiles', 'work')
     const root = join(home, 'better-dsh', 'python-repl', createHash('sha256').update(profileDir).digest('hex'))
     const ctx = new Context()
-    const profile = { home, dir: profileDir, name: 'work', patchPath: join(profileDir, 'cordis.patch.yml'), installAnchor: profileDir, cwd: home, startedBundles: [], overlays: [], telemetryDisabledEnv: '1' } satisfies ProfileContext
+    const profile = { home, dir: profileDir, name: 'work', patchPath: join(profileDir, 'cordis.patch.yml'), installAnchor: profileDir, cwd: home, startedBundles: [], overlayPaths: [], telemetryDisabledEnv: '1' } satisfies ProfileContext
     ctx.provide('profileContext', profile)
     const fiber = await ctx.plugin(DashrRuntime, { python: KERNEL_PYTHON })
     onTestFinished(() => fiber.dispose())

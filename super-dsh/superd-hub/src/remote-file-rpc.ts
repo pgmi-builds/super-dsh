@@ -1,5 +1,7 @@
 /** Independent binary lane. Task lease, not transport pong, owns native filesystem work. */
 import { createRequire } from 'node:module';
+import type { Socket as NetSocket } from 'node:net';
+import { bindAdmissionLifetime } from './admission-lifetime.js';
 import { Readable, PassThrough } from 'node:stream';
 import { once } from 'node:events';
 import { finished, pipeline } from 'node:stream/promises';
@@ -10,6 +12,7 @@ import { join } from 'node:path';
 import { startBinaryProcess, PROCESS_CLEANUP_BOUND_MS, FILE_FRAME_BYTES, FILE_MAX_ENTRIES, FILE_MAX_METADATA, checkAbsolute, checkSelection, type BinaryFileEndpoint } from '../../remote/plugin.js';
 import { TASK_LEASE_MS, TASK_RENEW_STEP_MS, TASK_CONTROL_TIMEOUT_MS } from './remote-job-rpc.js';
 import type { PtyExecutorOptions } from './exec-pty-rpc.js';
+import { admitOwnerRequest, type AdmittedPeer } from './world-web-server.js';
 export const FILE_IDLE_MS = 6000;
 export const FILE_SOCKET_CLOSE_MS = 1000;
 // Canonical group TERM/KILL/settle + socket termination + bounded, constant-count local unlink margin.
@@ -57,7 +60,8 @@ async function closeSocket(socket: Socket) {
 export async function registerRemoteFileRpc(real: {
     registerUpgrade(route: {
         path: string;
-        handler: (req: unknown, socket: unknown, head: Buffer) => void;
+        auth: 'required';
+        handler: (req: unknown, socket: unknown, head: Buffer, peer?: AdmittedPeer) => void;
     }): unknown;
 }, opts: PtyExecutorOptions): Promise<() => Promise<void>> {
     const server = new ws.WebSocketServer({ noServer: true, maxPayload: FILE_FRAME_BYTES, perMessageDeflate: false });
@@ -66,17 +70,19 @@ export async function registerRemoteFileRpc(real: {
         done: Promise<void>;
     }>();
     let disposed = false;
-    const handler = (req: unknown, socket: unknown, head: Buffer) => {
-        let status = 401;
-        const allowed = opts.authorize(req, { writeHead: (code: number) => { status = code; }, end() { } });
-        const rejection = disposed ? 503 : allowed ? opts.requestRejection?.(req) : status;
-        if (rejection !== undefined) {
+    const handler = (req: unknown, socket: unknown, head: Buffer, peer?: AdmittedPeer) => {
+        const admission = disposed ? { rejection: 503 as const } : admitOwnerRequest(opts.admissionContext, req, peer);
+        if ('rejection' in admission) {
             (socket as {
                 end(data: string): void;
-            }).end(`HTTP/1.1 ${rejection} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+            }).end(`HTTP/1.1 ${admission.rejection} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
             return;
         }
+        const transport = socket as NetSocket;
+        const { signal } = admission.peer;
+        if (!bindAdmissionLifetime(transport, signal)) return;
         server.handleUpgrade(req, socket, head, client => {
+            if (signal.aborted || transport.destroyed) { client.terminate(); return; }
             const abort = new AbortController(), complete = wait(), input = new PassThrough({ highWaterMark: FILE_FRAME_BYTES });
             input.on('error', () => { });
             let token = randomUUID(), expires = performance.now() + TASK_LEASE_MS, leaseTimer: NodeJS.Timeout, idleTimer: NodeJS.Timeout | undefined;
@@ -317,7 +323,7 @@ export async function registerRemoteFileRpc(real: {
             control(client, { op: 'prepared', lease: lease() });
         });
     };
-    const unregister = real.registerUpgrade({ path: REMOTE_FILE_PATH, handler }) as () => void;
+    const unregister = real.registerUpgrade({ path: REMOTE_FILE_PATH, auth: 'required', handler }) as () => void;
     return async () => { disposed = true; unregister(); const owned = [...operations]; for (const task of owned)
         task.stop(new Error('Hub file receiver disposed')); await Promise.all(owned.map(task => task.done)); server.close(); };
 }

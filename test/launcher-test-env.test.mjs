@@ -22,7 +22,7 @@ for (const mode of ['retained', 'explicit', 'missing']) test(`test env ${mode}`,
 
 test('explicit test binary prefix reaches the actual launcher unit PATH', () => {
  const pathOption = launcher.split('\n').find(line => line.includes('--property=Environment="PATH='));
- const result = spawnSync('bash', ['-euc', 'printf "%s" '+pathOption.trim().replace(/\\$/, '')], {encoding:'utf8',env:{PATH:process.env.PATH,HOME:'/fixture/home',SUPERD_TEST_BIN_DIR:'/fixture/bin'}});
+ const result = spawnSync('bash', ['-euc', 'printf "%s" '+pathOption.trimEnd().slice(0,-1)], {encoding:'utf8',env:{PATH:process.env.PATH,HOME:'/fixture/home',NODE_DIR:'/fixture/node',SUPERD_TEST_BIN_DIR:'/fixture/bin'}});
  assert.equal(result.status,0,result.stderr);
- assert.equal(result.stdout,'--property=Environment=PATH=/fixture/bin:/fixture/home/.local/bin:/usr/local/bin:/usr/bin:/bin');
+ assert.equal(result.stdout,'--property=Environment=PATH=/fixture/node:/fixture/bin:/fixture/home/.local/bin:/usr/local/bin:/usr/bin:/bin');
 });

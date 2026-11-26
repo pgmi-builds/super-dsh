@@ -43,13 +43,10 @@
  * install is idempotent (per-leg guards) and best-effort (every leg is
  * individually guarded; a failure disables that leg only).
  *
- * Injection (the web-trust emission path, ordered AFTER it — spec §3.4 hard
- * constraint): the row is a `webserver/index-inject` head script pushed by the
- * `superd-fusion-transport` component, composed through the composite row
- * `super-dsh/fusion-transport` positioned after `better-dsh/web-trust`. Both
- * components wait for `webServer`; Better Dash prepends its ownership script
- * to the injection table, so asynchronous module loading cannot place it after
- * the fusion script. The ownership verdict executes before application boot.
+ * Injection uses the native `webserver/index-inject` head-script event.
+ * The `superd-fusion-transport` row is independent of Better Dash and its
+ * retired WebTrust component. The real fusion transport owns its addressed
+ * world connection; it does not relax the native HTTP/WS source policy.
  * Row gate: the row config `enabled`, ON by default — the composite patch
  * composing this row is the switch. `enabled: false` (or `disabled: true`)
  * leaves the component dormant: no listener, no script, no flag global.

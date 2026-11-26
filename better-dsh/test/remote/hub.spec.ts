@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRealRemoteHarness } from './real-harness.ts'
+import { nativeHubServer } from './native-hub-server.ts'
 
 it('rejects unavailable Hub explicitly without falling back to SSH and keeps BYO working', async () => {
   const h = await createRealRemoteHarness({ copies: 1, driverOptions: { rosterRunner: async () => ({ exit: 1, stdout: '', stderr: '', timedOut: false, durationMs: 0 }), oneshotArgvFor: () => { throw new Error('WRONG SSH FALLBACK') } } })
@@ -40,19 +41,13 @@ it('optional real Hub registration updates existing scoped catalog, keeps empty 
 })
 
 it('real scoped Hub calls preserve shell state, isolate Agent incarnations and leave provider alive when tool row exits', async () => {
-  const { createServer } = await import('node:http')
   const { registerPtyExecutor } = await import('../../../super-dsh/superd-hub/dist/exec-pty-rpc.js')
   const { upsertRemote } = await import('../../../super-dsh/superd-hub/dist/machines.js')
   const { installHubRemoteTransport } = await import('../../../super-dsh/superd-hub/dist/remote-row.js')
   const home = await mkdtemp(join(tmpdir(), 'remote-hub-scoped-'))
   const h = await createRealRemoteHarness({ copies: 2, driverOptions: { execTimeoutSec: 1 } })
-  const server = createServer()
-  let handler: Parameters<Parameters<typeof registerPtyExecutor>[0]['registerUpgrade']>[0]['handler'] | undefined
-  const off = await registerPtyExecutor({ registerUpgrade: route => { handler = route.handler; return () => { handler = undefined } } } as Parameters<typeof registerPtyExecutor>[0], { authorize: req => (req as import('node:http').IncomingMessage).headers.cookie === 'paired=fixture' })
-  server.on('upgrade', (req, socket, head) => handler?.(req as never, socket as never, head as never))
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address() as import('node:net').AddressInfo
-  upsertRemote(home, { id: 'peer', name: 'no-ssh', origin: `http://127.0.0.1:${address.port}`, cookie: 'paired=fixture', enabled: true, addedAt: Date.now() })
+  const endpoint = await nativeHubServer(server => registerPtyExecutor(server, {}), { cookie: 'paired=fixture' })
+  upsertRemote(home, { id: 'peer', name: 'no-ssh', origin: endpoint.origin, cookie: 'paired=fixture', enabled: true, addedAt: Date.now() })
   const providerRow = await h.ctx.plugin({ name: 'real-hub', apply: ctx => installHubRemoteTransport(ctx, { home }) })
   try {
     const first = await h.createAgent('same-session')
@@ -82,8 +77,7 @@ it('real scoped Hub calls preserve shell state, isolate Agent incarnations and l
     const fresh = await h.createAgent('fresh')
     expect((await h.invoke(fresh, { action: 'exec', target: 'hub:peer', cmd: 'printf "%s" "${OWNER_VALUE-empty}"' })).text).toContain('empty')
   } finally {
-    await h.dispose(); await providerRow.dispose(); off()
-    await new Promise<void>(resolve => server.close(() => resolve()))
+    await h.dispose(); await providerRow.dispose(); await endpoint.close()
     await rm(home, { recursive: true, force: true })
   }
 })

@@ -14,9 +14,8 @@
  * X120-left-band / right three quarters, ≥40px travel, ×1.3 horizontal
  * dominance, 0.15 px/ms average velocity, one shot mid-drag). The gesture
  * leg is delivered as before: this row renders the page global through ONE
- * `webserver/index-inject` listener (the MOBILE LEG); the trusted-page
- * authorities leg lives on the sibling `dashr-web-trust` row; the event is
- * a list, so the two rows compose and toggle independently.
+ * `webserver/index-inject` listener. Mobile behavior is independent of native
+ * authentication, connection admission, and deployment trusted domains.
  *
  * @module dashr/mobile
  */
@@ -25,7 +24,7 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '#schemastery'
 // Type-only: pulls the `webserver/index-inject` Events merge into this program.
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { buildMobileScript, type MobileConfig } from '../web-trust.ts'
+import { buildMobileScript, type MobileConfig } from './boot-script.ts'
 
 /** Cordis plugin name. */
 export const name = 'dashr-mobile'

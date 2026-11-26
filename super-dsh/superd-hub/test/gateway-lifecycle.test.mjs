@@ -4,17 +4,15 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
 import * as Gateway from '../dist/gateway.js'
-import { PAIRING_AUTH_PATH } from '../dist/pairing-auth.js'
+import { pairingTokenUrl } from '../dist/pairing-auth.js'
 import { PTY_EXEC_PATH } from '../dist/exec-pty-rpc.js'
-
-const require = createRequire(new URL('../../../better-dsh/package.json', import.meta.url))
-const load = spec => import(pathToFileURL(require.resolve(spec)).href)
-const { Context } = await load('@deepseek-ai/cordis')
-const { WebServer } = await load('@deepseek-ai/dsh-host-webserver')
-const NativeConnection = await load('@deepseek-ai/dsh-client-connection')
+import { Context } from '@deepseek-ai/cordis'
+import { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import * as NativeConnection from '@deepseek-ai/dsh-client-connection'
+// This new native package is not a Hub runtime dependency; use the rebuilt
+// upstream test anchor, without adding a production peer or touching the farm.
+import * as NativeToken from '../../../upstream/deepseek-harness/packages/host/authentication-token/lib/index.js'
 
 async function bench(t) {
   const home = mkdtempSync(join(tmpdir(), 'superd-gateway-lifecycle-'))
@@ -44,11 +42,17 @@ async function bench(t) {
     await fiber.await()
     return fiber
   }
+  // Token authentication remains a native plugin, injected again whenever the
+  // Connection owner changes; no retired Super pairing route or Better bundle.
+  await ctx.plugin(NativeToken, { cookieMaxAgeDays: 30 }).await()
   const pairing = async () => {
-    const tokenUrl = new URL(ctx.connection.authenticatedUrl(origin))
-    const response = await fetch(origin + PAIRING_AUTH_PATH + tokenUrl.search, { redirect: 'manual' })
+    const tokenUrl = pairingTokenUrl(ctx, origin)
+    assert.ok(tokenUrl, 'native entry-url contributor provides the launch token')
+    const response = await fetch(tokenUrl, { redirect: 'manual' })
     assert.equal(response.status, 303)
-    assert.ok(response.headers.getSetCookie().some(cookie => cookie.startsWith('dsh-auth-')))
+    const cookie = response.headers.getSetCookie().map(s => s.split(';')[0]).join('; ')
+    assert.match(cookie, /dsh-auth-/)
+    return cookie
   }
   return { ctx, port, origin, connect, pairing }
 }
@@ -117,9 +121,7 @@ test('Hub body provides remote transport and receives exec without model tool ro
   assert.equal(b.ctx.get('superdRemoteTransport')?.protocol, 1)
   assert.deepEqual(b.ctx.get('superdRemoteTransport').listTargets(), [])
   assert.equal(b.ctx.get('tools'), undefined)
-  const url = new URL(b.ctx.connection.authenticatedUrl(b.origin))
-  const response = await fetch(b.origin + PAIRING_AUTH_PATH + url.search, { redirect: 'manual' })
-  const cookie = response.headers.getSetCookie().map(s => s.split(';')[0]).join('; ')
+  const cookie = await b.pairing()
   const exec = await fetch(b.origin + '/api/superd/exec', { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ cmd: 'printf peer-local' }) })
   assert.equal(exec.status, 200)
   assert.equal((await exec.json()).stdout, 'peer-local')

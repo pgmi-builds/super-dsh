@@ -7,12 +7,14 @@
 // child's exit is announced as one JSON control frame `{"op":"exit","code":N}`
 // before the socket closes; WS close (any reason) group-kills the child.
 //
-// Auth/trust: the same gate as the /hub family — connection.authorizeIndex
-// (cookie) FIRST, then the browser-trust fence (requestRejection) — an
-// upgrade is never weaker than its sibling HTTP routes (hub-route precedent).
+// Authentication and source admission belong to WebServer; only live owners
+// may reach the OS executor after admission.
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createRequire } from 'node:module'
+import type { Socket } from 'node:net'
+import { bindAdmissionLifetime } from './admission-lifetime.js'
 import type { A2aLogFn } from './a2a-log.js'
+import { admitOwnerRequest, type AdmittedPeer, type AdmissionContext } from './world-web-server.js'
 
 /** The exact upgrade path this executor claims. */
 export const PTY_EXEC_PATH = '/api/superd/exec/pty'
@@ -55,10 +57,8 @@ function rejectUpgrade(socket: unknown, status: number, body: string): void {
 }
 
 export interface PtyExecutorOptions {
-  /** The ctx0 auth gate (connection.authorizeIndex) — cookie auth comes first. */
-  authorize(req: unknown, res: unknown): boolean
-  /** The ctx0 browser-trust fence (connection.requestRejection): Host/Origin policy. */
-  requestRejection?(req: unknown): number | undefined
+  /** Native host context; only legacy carriers need explicit admission. */
+  admissionContext?: AdmissionContext
   log?: A2aLogFn
 }
 
@@ -107,26 +107,26 @@ function runPump(client: WsClientLike, log?: A2aLogFn): void {
  * sibling). @returns the dispose fn.
  */
 export async function registerPtyExecutor(
-  real: { registerUpgrade(route: { path: string; handler: (req: unknown, socket: unknown, head: Buffer) => void }): unknown },
+  real: { registerUpgrade(route: { path: string; auth: 'required'; handler: (req: unknown, socket: unknown, head: Buffer, peer?: AdmittedPeer) => void }): unknown },
   opts: PtyExecutorOptions,
 ): Promise<() => void> {
   const ws = await loadWsServer()
   const server = new ws.WebSocketServer({ noServer: true })
-  const handler = (req: unknown, socket: unknown, head: Buffer): void => {
-    // auth first, then trust fence — identical ordering to the /hub family
-    let status = 401
-    let body = ''
-    const admitted = opts.authorize(req, {
-      writeHead: (answered: number) => { status = answered },
-      end: (chunk?: unknown) => { if (chunk !== undefined && chunk !== null) body = String(chunk) },
-    })
-    if (!admitted) { rejectUpgrade(socket, status, body !== '' ? body : JSON.stringify({ error: 'unauthorized' })); return }
-    const rejection = opts.requestRejection?.(req)
-    if (rejection !== undefined) {
-      rejectUpgrade(socket, rejection, JSON.stringify({ error: rejection === 401 ? 'unauthorized' : 'forbidden' }))
+  const handler = (req: unknown, socket: unknown, head: Buffer, peer?: AdmittedPeer): void => {
+    const admission = admitOwnerRequest(opts.admissionContext, req, peer)
+    if ('rejection' in admission) {
+      const rejection = admission.rejection
+      rejectUpgrade(socket, rejection, JSON.stringify({ error: rejection === 401 ? 'unauthorized' : rejection === 403 ? 'forbidden' : 'unavailable' }))
       return
     }
-    server.handleUpgrade(req, socket, head, (client) => runPump(client, opts.log))
+    const transport = socket as Socket
+    const { signal } = admission.peer
+    if (!bindAdmissionLifetime(transport, signal)) return
+    server.handleUpgrade(req, socket, head, (client) => {
+      // The ws handoff can outlive admission (e.g. asynchronous verification).
+      if (signal.aborted || transport.destroyed) { client.terminate(); return }
+      runPump(client, opts.log)
+    })
   }
-  return real.registerUpgrade({ path: PTY_EXEC_PATH, handler }) as () => void
+  return real.registerUpgrade({ path: PTY_EXEC_PATH, auth: 'required', handler }) as () => void
 }

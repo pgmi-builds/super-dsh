@@ -8,23 +8,12 @@ import assert from 'node:assert/strict'
 import { registerHubRoute } from '../dist/hub-route.js'
 import { registerForeignTarget, unregisterForeignTarget, getTarget } from '../dist/targets.js'
 import { createOwnershipIndex } from '../dist/ownership.js'
+import { nativeServer } from './native-server.mjs'
 
-function fakeReal() {
-  return {
-    routes: new Map(),
-    upgrades: new Map(),
-    register(route) {
-      const id = `${route.kind}:${route.path}`
-      if (this.routes.has(id)) throw new Error(`webserver: duplicate route ${id}`)
-      this.routes.set(id, route)
-      return () => this.routes.delete(id)
-    },
-    registerUpgrade(route) { this.upgrades.set(route.path, route); return () => this.upgrades.delete(route.path) },
-    registerFallback() { return () => { } },
-    tapIndex() { return () => { } },
-    port: 4999,
-    host: '127.0.0.1',
-  }
+async function nativeReal(t) {
+  const b = await nativeServer()
+  t.after(() => b.close())
+  return { register: b.server.register.bind(b.server), registerUpgrade: b.server.registerUpgrade.bind(b.server), origin: b.origin, cookie: b.cookie }
 }
 
 function world(key, calls) {
@@ -40,26 +29,13 @@ function world(key, calls) {
   }
 }
 
-function fakeRes() {
-  return { status: 0, body: undefined, writeHead(status) { this.status = status }, end(body) { this.body = body } }
-}
-
-function request(body, url) {
-  return {
-    url,
-    method: 'POST',
-    headers: {},
-    async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) },
-  }
-}
-
-/** One demuxed request through the family (`agent` rides the query). */
+/** One actual native-admitted HTTP request through the family. */
 async function call(real, agent, url, body) {
-  const res = fakeRes()
-  const handler = real.routes.get('prefix:/hub').handler
   const sep = url.includes('?') ? '&' : '?'
-  await handler(request(body, `${url}${sep}agent=${agent}`), res)
-  return { status: res.status, body: JSON.parse(res.body) }
+  const response = await fetch(`${real.origin}${url}${sep}agent=${agent}`, {
+    method: 'POST', headers: { cookie: real.cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  return { status: response.status, body: await response.json() }
 }
 
 function envelope(rpcId, method, payload) {
@@ -71,15 +47,14 @@ function hub(real, worlds) {
   for (const [key, gateway] of Object.entries(worlds)) registerForeignTarget({ key, gateway })
   return registerHubRoute({
     real,
-    authorize: () => true,
     // The LIVE registry, exactly like gateway.ts — target retirement is
     // observable through the family.
     gatewayOf: (label) => { const t = getTarget(label); return t === undefined ? undefined : { gateway: t.gateway, peer: t.peer } },
   })
 }
 
-test('two worlds behind /hub keep separate call ledgers under interleaved traffic', async () => {
-  const real = fakeReal()
+test('two worlds behind /hub keep separate call ledgers under interleaved traffic', async t => {
+  const real = await nativeReal(t)
   const ompCalls = []
   const codexCalls = []
   const disposeHub = hub(real, { omp: world('omp', ompCalls), codex: world('codex', codexCalls) })
@@ -95,8 +70,8 @@ test('two worlds behind /hub keep separate call ledgers under interleaved traffi
   unregisterForeignTarget('codex')
 })
 
-test('a wrong sessionId is answered once by the addressed world and probes nothing else', async () => {
-  const real = fakeReal()
+test('a wrong sessionId is answered once by the addressed world and probes nothing else', async t => {
+  const real = await nativeReal(t)
   const ompCalls = []
   const codexCalls = []
   const disposeHub = hub(real, { omp: world('omp', ompCalls), codex: world('codex', codexCalls) })
@@ -116,8 +91,8 @@ test('a wrong sessionId is answered once by the addressed world and probes nothi
   unregisterForeignTarget('codex')
 })
 
-test('an ownership hit routes to the owning world without touching the other', async () => {
-  const real = fakeReal()
+test('an ownership hit routes to the owning world without touching the other', async t => {
+  const real = await nativeReal(t)
   const ompCalls = []
   const codexCalls = []
   const disposeHub = hub(real, { omp: world('omp', ompCalls), codex: world('codex', codexCalls) })
@@ -134,8 +109,8 @@ test('an ownership hit routes to the owning world without touching the other', a
   unregisterForeignTarget('codex')
 })
 
-test('retiring one target leaves the other serving through the same family', async () => {
-  const real = fakeReal()
+test('retiring one target leaves the other serving through the same family', async t => {
+  const real = await nativeReal(t)
   const ompCalls = []
   const codexCalls = []
   const disposeHub = hub(real, { omp: world('omp', ompCalls), codex: world('codex', codexCalls) })
