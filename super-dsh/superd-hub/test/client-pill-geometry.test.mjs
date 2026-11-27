@@ -44,8 +44,14 @@ test('pillStyle: right edge one row-inset inside the row, vertically centered', 
   assert.equal(style.transform, 'translateY(-50%)')
 })
 
-test('pillStyle: the default inset is the native panelRow horizontal padding (8px)', () => {
-  assert.equal(PILL_ROW_INSET, 8)
-  const style = pillStyle({ dx: 100, cy: 12 }, 30)
-  assert.equal(style.left, 100 - 8 - 30)
+test('pillStyle keeps both selector widths clear of the native pin hit area', () => {
+  const box = measurePillBox({ row: ROW, wrap: WRAP })
+  // Native .panelUnpin is right: 0 and 28px wide. The selector needs an
+  // 8px gap before that entire hit area, even when hover/focus reveals it.
+  const pinLeft = ROW.right - 28
+  for (const width of [30, 50]) {
+    const style = pillStyle(box, width)
+    const selectorRight = WRAP.left + style.left + width
+    assert.equal(pinLeft - selectorRight, 8, `selector width ${width}: gap before native pin`)
+  }
 })

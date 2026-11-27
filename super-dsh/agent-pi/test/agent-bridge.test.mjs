@@ -36,6 +36,7 @@ function fakeClient() {
   const failures = [];
   const calls = { setModel: [] };
   return {
+    config: {},
     listeners,
     failures,
     calls,

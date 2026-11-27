@@ -53,8 +53,12 @@ export function measurePillBox(input: PillMeasureInput): PillBox {
   }
 }
 
-/** The row's own horizontal padding (native `.panelRow`): the selector's inset. */
-export const PILL_ROW_INSET = 8
+/**
+ * Reserve the native `.panelUnpin` hit area (28px at right: 0), plus an 8px
+ * gap. The pin appears on hover/focus, and stays visible on touch devices;
+ * the interactive selector must remain clear of it in every state.
+ */
+export const PILL_ROW_INSET = 28 + 8
 
 /** Structural CSS style the render side spreads into the pill span. */
 export interface PillStyle {

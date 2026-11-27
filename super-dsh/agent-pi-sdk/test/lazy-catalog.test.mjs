@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Context } from '@deepseek-ai/cordis';
+import { PiProvider } from '../dist/index.js';
+import { PiSessionClient } from '../dist/pi-client.js';
+import { configurePiSdkHome, warmPiCatalog, readPiModelCatalog } from '../dist/models.js';
+import { ensureSdkRuntime, createSdkRuntimeDeps, sdkRuntimeLayout } from '../dist/sdk-runtime.js';
+test('boot/draft/model-list stay empty and download-free; first cached real session refreshes catalog/routes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'superd-pi-sdk-cold-')), home = join(root, 'agents', 'pi-sdk');
+    const registrations = [];
+    const ctx = new Context();
+    ctx.provide('dshHomePath', home);
+    ctx.provide('agents', { setFactory() { } });
+    ctx.provide('llm', { registerAdapter(ids) { const reg = { ids, replaced: [] }; registrations.push(reg); const h = () => { }; h.replace = ids => { reg.replaced.push(ids); }; return h; } });
+    const provider = new PiProvider(ctx);
+    assert.ok(provider);
+    await warmPiCatalog();
+    assert.deepEqual(readPiModelCatalog().models, []);
+    assert.equal(existsSync(sdkRuntimeLayout(home).dir), false);
+    const client = await PiSessionClient.spawn([], root, { kind: 'create' }, undefined, { worldHome: home, onRuntimeReady: () => provider.runtimeReady() });
+    assert.equal(client.spawned, false);
+    client.getState();
+    await client.setModel('test', 'model');
+    assert.equal(existsSync(sdkRuntimeLayout(home).dir), false);
+    assert.ok(registrations[0].replaced.every(ids => ids.length === 0));
+    const layout = sdkRuntimeLayout(home);
+    let installCalls = 0;
+    await ensureSdkRuntime(home, { ...createSdkRuntimeDeps(), log() { }, run: async (_cmd, _args, { cwd }) => {
+            installCalls++;
+            const base = join(cwd, 'node_modules/@earendil-works/pi-coding-agent');
+            mkdirSync(join(base, 'dist'), { recursive: true });
+            writeFileSync(join(base, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '0.84.2', type: 'module' }));
+            writeFileSync(join(base, 'dist/index.js'), `export const ModelRuntime={async create(){return {async getAvailable(){return [{id:'model',provider:'test',name:'Test model'}]},getModel(){return {id:'model',provider:'test'}}}}};
+   export class SessionManager {static create(){return {}} static open(){return {}}}
+   export async function createAgentSession(){return {session:{sessionFile:undefined,sessionId:'test',subscribe(){return ()=>{}},async prompt(){},dispose(){}}}};`);
+        } });
+    await client.prompt('hello');
+    assert.equal(client.spawned, true);
+    assert.equal(installCalls, 1);
+    assert.deepEqual(readPiModelCatalog().models.map(m => m.id), ['model']);
+    assert.deepEqual(registrations[0].replaced.at(-1), ['test']);
+    client.close();
+});

@@ -72,6 +72,7 @@ import { createAgentModelFace, recordedModelSelection, withSystemHead, type With
 import { createScope, type Scope } from "@deepseek-ai/dsh-scope";
 import type { WireAssistantMessageEvent, WireContentBlock, WireEvent, WireMessage } from "./pi-events.js";
 import type { PiSessionClient } from "./pi-client.js";
+import { defaultPermissionPreset, envApprovalMode, piToolset, presetFromEvents } from './permission.js';
 import { PI_IDLE_EXIT_MS } from "./knobs.js";
 import { trace } from "./knobs.js";
 // Type-only: pulls dsh-commands' `Context.commands` augmentation into this
@@ -355,6 +356,9 @@ export class PiAgent implements Agent {
       },
     });
     this.#client = client;
+    client.config.resolveTools = () => piToolset(envApprovalMode()
+      ?? presetFromEvents(this.session.snapshotEvents())
+      ?? defaultPermissionPreset(loopCtx));
     this.#onIdleExit = onIdleExit;
     this.#runtimeInfo = runtimeInfo;
     this.#dispatch = agentEvents(loopCtx, this);

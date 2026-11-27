@@ -12,8 +12,8 @@ import { activeAgentName, hubRowActive, seatClickDecision, switchAffordance } fr
 
 /**
  * The Hub sidebar row's icon share (`sidebar.panellist`, list id `hub`): the
- * mark plus — while the sidebar is wide — the agent selector pinned to the
- * row's right edge. The row's label stays the constant `Hub` (the registration
+ * mark plus — while the sidebar is wide — the agent selector placed before
+ * the native pin action. The row's label stays the constant `Hub` (the registration
  * site passes it): the ACTIVE agent is read from the selector itself, whose
  * runtime mark sits beside its chevron. Clicking the row opens the Hub main
  * panel; only the selector and its menu are ours.
@@ -50,7 +50,8 @@ import { activeAgentName, hubRowActive, seatClickDecision, switchAffordance } fr
  * span, and the `Menu` wrapper span (upstream `.root`) is `position: relative`
  * in-flow inside the row — so the selector anchors to that wrapper with
  * `position: absolute`, at wrapper-relative offsets derived from the row
- * button's measured box (pill-geometry.ts; re-measured on mount, on wide/rail
+ * button's measured box, reserving the native pin's 28px hit area plus an 8px
+ * gap (pill-geometry.ts; re-measured on mount, on wide/rail
  * flips, on window resize and on the row's own box changes). The offsets are
  * scroll-INVARIANT by construction — both boxes ride the same flow — so the
  * pill tracks the row through any sidebar scroll natively, zero JS per

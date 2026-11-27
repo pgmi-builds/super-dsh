@@ -14,7 +14,7 @@ import { packPackage } from './pack-package.mjs'
 import { buildBetterDash } from './build-better.mjs'
 import { buildRemote } from './build-remote.mjs'
 import { verifyPackagePair } from './verify-package-pair.mjs'
-import { buildPiBundle, verifyPiBundle, PI_PACKAGE } from './build-pi.mjs'
+import { verifyPiDelivery } from './verify-pi-delivery.mjs'
 
 const LINE = join(dirname(fileURLToPath(import.meta.url)), '..')
 const REPO = dirname(LINE)
@@ -42,7 +42,7 @@ const run = (cmd, cwd) => execSync(cmd, {
 // modules) would ship silently in the next release. Clean every generated
 // directory first; `super-dsh/client/index.js` is deliberately tracked and is
 // rewritten by build-superd-client.mjs below.
-const AGENTS = ['agent-omp', 'agent-codex', 'agent-claude', 'agent-pi', 'agent-hermes', 'agent-agy',
+const AGENTS = ['agent-omp', 'agent-codex', 'agent-claude', 'agent-pi', 'agent-pi-sdk', 'agent-hermes', 'agent-agy',
   // The opt-in SDK half of the Antigravity split (world key `agy-sdk`). Built
   // and packed like every other adapter — its composite row is `disabled: true`.
   'agent-agy-sdk',
@@ -83,13 +83,12 @@ for (const pkg of AGENTS) {
 }
 
 const { version } = manifest
-buildPiBundle(LINE, REPO)
 console.log(`[pack] npm pack super-dsh@${version}`)
 packPackage(LINE, PACK_DIR)
 console.log(`[pack] tarball: ${PACK_DIR}/super-dsh-${version}.tgz`)
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 const superDash = { name: manifest.name, version, source: LINE, tarball: join(PACK_DIR, `super-dsh-${version}.tgz`) }
-verifyPiBundle(superDash.tarball, manifest.dependencies[PI_PACKAGE])
+verifyPiDelivery(superDash.tarball)
 const independentPackages = verifyPackagePair(superDash.tarball, betterDash.tarball)
 console.log('[pack] verified independent synchronized packages; no Better dependency or payload in Super')
 const pair = { independentPackages, builtAt: new Date().toISOString(), betterDash: { ...betterDash, sha256: sha256(betterDash.tarball) }, superDash: { ...superDash, sha256: sha256(superDash.tarball) } }

@@ -25,6 +25,7 @@ import {
   spawnWorld,
   worldMountPatches, provisionWorldProfile, resolveInstallAnchor,
 } from '../../superd-hub/dist/index.js'
+import { preparePiWorlds } from './world-transition.js'
 import { ownWorld } from '../../superd-hub/dist/world-lifecycle.js'
 
 export const name = 'agent-pi'
@@ -46,6 +47,7 @@ export function apply(ctx: HostContext): void {
   // no cwd contract — deriving the world root from cwd spawns worlds into a
   // garbage tree or throws inside apply() and kills the whole host boot.
   const root = resolveDshHome()
+  preparePiWorlds(root)
   // Nested home: the world's DSH data lives INSIDE `agents/<label>` (sessions
   // / settings / workspaces, and the adapter's dsh-sessions.json mapping).
   // pi's RUNTIME home is the native ~/.pi (2026-09-17 ruling) — nothing is

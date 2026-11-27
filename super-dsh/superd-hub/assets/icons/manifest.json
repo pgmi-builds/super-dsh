@@ -15,6 +15,7 @@
     "agent-hermes": "hermes.png",
     "agent-omp": "omp.svg",
     "agent-omp-sdk": "omp.svg",
-    "agent-pi": "pi.svg"
+    "agent-pi": "pi.svg",
+    "agent-pi-sdk": "pi.svg"
   }
 }

@@ -1,30 +1,6 @@
-/**
- * models — the shared pi ModelRuntime seam and the memoized model catalog.
- *
- * ONE ModelRuntime per process (the SDK's app-level model/auth service: it
- * reads the native `~/.pi/agent` tree — auth.json, models-store.json,
- * models.json — so user-configured providers work identically; the
- * 2026-09-17 native-home ruling means we do NOT redirect any of it). The
- * runtime is injectable (`setPiModelRuntimeFactory`) so tests never load the
- * real SDK.
- *
- * The catalog memo fills on `warmPiCatalog()` (provider boot calls it once,
- * fire-and-forget); `readPiModelCatalog()` is a synchronous memo read for
- * the call sites codex served from a sync disk read (route pinning, default
- * model push). Cold → empty models + `defaultSelection: undefined`, with
- * codex's placeholder-omit semantics at the call sites (nothing is invented
- * and no placeholder value ever leaves this module).
- *
- * Model identity (omp parity, 2026-09-17 parity fixes): every entry carries
- * its REAL pi provider slug (`deepseek`, `zai`, …) plus the BARE model id,
- * and the picker groups by the distinct slug routes this adapter registers
- * after the warm (`piProviderIds` → registration `handle.replace`). Model
- * ids therefore never collide across providers and no umbrella re-branding
- * collapses them into one "Pi" group. `PI_PROVIDER_ID` survives only as the
- * boot placeholder route (`registerAdapter` must not be empty) and in the
- * legacy split path: selections stored before the split arrive as
- * `<provider>/<modelId>` composites under the umbrella route, which
- * `splitCatalogId` (FIRST slash) still resolves.
+/** Native Pi model catalog, queried through an ephemeral --no-session RPC child.
+ * The CLI owns available/authenticated model discovery. The synchronous memo
+ * and provider grouping preserve the existing Pi selector contract.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -48,12 +24,14 @@ export interface PiModelRuntimeLike {
 
 export type PiModelRuntimeFactory = () => Promise<PiModelRuntimeLike>;
 
-/** Default factory: the real SDK's ModelRuntime (dynamic import, cached). */
+/** Native CLI is the catalog authority; the query uses no saved session. */
 let runtimeFactory: PiModelRuntimeFactory = async () => {
-  const sdk = (await import("@earendil-works/pi-coding-agent")) as unknown as {
-    ModelRuntime: { create(options?: unknown): Promise<PiModelRuntimeLike> };
+  const { localPiModels } = await import('./rpc-session.js');
+  const models = await localPiModels() as Array<{ provider: string; id: string }>;
+  return {
+    getAvailable: async () => models,
+    getModel: (provider, modelId) => models.find(model => model.provider === provider && model.id === modelId),
   };
-  return sdk.ModelRuntime.create();
 };
 
 /** Replace the runtime factory (tests inject a fake). */
@@ -66,7 +44,7 @@ let runtimePromise: Promise<PiModelRuntimeLike> | undefined;
 
 /** The shared ModelRuntime (memoized; one per process). */
 export function getPiModelRuntime(): Promise<PiModelRuntimeLike> {
-  runtimePromise ??= runtimeFactory();
+  runtimePromise ??= runtimeFactory().catch(error => { runtimePromise = undefined; throw error; });
   return runtimePromise;
 }
 
@@ -137,7 +115,7 @@ export function warmPiCatalog(): Promise<void> {
       });
     }
     memo = models;
-  })();
+  })().catch(error => { warmPromise = undefined; throw error; });
   return warmPromise;
 }
 

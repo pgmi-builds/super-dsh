@@ -12,6 +12,7 @@
 | [`10-dsh-checkpoints.md`](10-dsh-checkpoints.md) | **必读**——新接 / 改动任何 `agent-*`，交付验收前逐条过 G1–G6 |
 | [`20-upstream-drift.md`](20-upstream-drift.md) | DSH 上游或 foreign runtime 任一侧升级时；发生事故 / 弯路时 |
 | [`30-hermes.md`](30-hermes.md) | 触碰 agent-hermes 的任何时刻 |
+| [`31-pi.md`](31-pi.md) | 触碰 Pi CLI / SDK adapter、运行时下载或缓存修复时 |
 
 ## 目录定位
 

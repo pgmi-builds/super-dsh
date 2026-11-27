@@ -22,7 +22,7 @@ const EXPECTED_IDS = [
   'agent-codex', 'agent-codex-sdk',
   'agent-hermes',
   'agent-omp', 'agent-omp-sdk',
-  'agent-pi',
+  'agent-pi', 'agent-pi-sdk',
 ]
 
 test('runtimeIdOf: the package-name convention (native reserved, agent-<key> otherwise)', () => {
@@ -64,6 +64,7 @@ test('generated module mirrors the manifest one-to-one (regenerate on manifest d
 
 test('SDK half-lines share the main line mark (one agent, one artwork)', () => {
   assert.equal(RUNTIME_ICON_ASSETS['agent-omp'].uri, RUNTIME_ICON_ASSETS['agent-omp-sdk'].uri)
+  assert.equal(RUNTIME_ICON_ASSETS['agent-pi'].uri, RUNTIME_ICON_ASSETS['agent-pi-sdk'].uri)
   assert.equal(RUNTIME_ICON_ASSETS['agent-codex'].uri, RUNTIME_ICON_ASSETS['agent-codex-sdk'].uri)
   assert.equal(RUNTIME_ICON_ASSETS['agent-agy'].uri, RUNTIME_ICON_ASSETS['agent-agy-sdk'].uri)
 })

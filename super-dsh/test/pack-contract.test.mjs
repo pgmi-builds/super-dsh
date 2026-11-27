@@ -79,15 +79,15 @@ test("no dependency map in the pack declares a codex binary/SDK package", () => 
 test("the pack root avoids installation-time platform runtime dependencies", () => {
   const manifest = JSON.parse(readFileSync(join(packRoot, "package.json"), "utf8"));
   // The 0.1.11 incident list: everything here ships a native binary through
-  // aliased optionalDependencies. Pi's separately verified prebuilt bundle
-  // carries its upstream assets without installation-time builds.
+  // aliased optionalDependencies. Pi SDK is fetched only at runtime.
   assert.equal(manifest.dependencies?.["@openai/codex"], undefined);
   assert.equal(manifest.dependencies?.["@openai/codex-sdk"], undefined);
   assert.equal(manifest.optionalDependencies, undefined, "no optionalDependencies at the pack root");
 });
 
-test("Pi SDK must be physically bundled so its transitive hooks need no consumer approval", () => {
+test("Pi SDK is absent from consumer runtime dependency maps and bundle", () => {
   const manifest = JSON.parse(readFileSync(join(packRoot, "package.json"), "utf8"));
-  assert.ok(manifest.bundledDependencies?.includes("@earendil-works/pi-coding-agent"),
-    "a dependency declaration alone leaves Pi's transitive install hooks to the consumer");
+  for (const field of ["dependencies", "optionalDependencies", "peerDependencies"])
+    assert.equal(manifest[field]?.["@earendil-works/pi-coding-agent"], undefined);
+  assert.ok(!manifest.bundledDependencies?.includes("@earendil-works/pi-coding-agent"));
 });

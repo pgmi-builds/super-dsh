@@ -56,6 +56,10 @@
       name: 'super-dsh/agents/codex'
     - id: agent-pi
       name: 'super-dsh/agents/pi'
+    # Optional in-process Pi SDK; fetched on first prompt, never bundled.
+    - id: agent-pi-sdk
+      name: 'super-dsh/agents/pi-sdk'
+      disabled: true
     - id: agent-hermes
       name: 'super-dsh/agents/hermes'
     - id: agent-agy

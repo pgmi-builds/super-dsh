@@ -1,7 +1,7 @@
 {
   "name": "@pgmi-builds/agent-pi",
   "version": "0.1.0",
-  "description": "Pi provider for DeepSeek Harness (dsh) — an AgentFactory that embeds the pi coding agent in-process via the @earendil-works/pi-coding-agent SDK and bridges pi's session surface into Dash Agent/Session contracts . pi keeps its native data home ~/.pi (2026-09-17 ruling).",
+  "description": "Pi local CLI adapter for DeepSeek Harness; drives the installed pi executable through official JSONL RPC.",
   "type": "module",
   "exports": {
     ".": "./dist/index.js",
@@ -22,7 +22,6 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "0.84.2",
     "zod": "4.4.3"
   },
   "peerDependencies": {

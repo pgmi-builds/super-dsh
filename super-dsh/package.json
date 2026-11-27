@@ -1,6 +1,6 @@
 {
   "name": "super-dsh",
-  "version": "0.3.6-a",
+  "version": "0.3.6-d",
   "description": "Super D for the DeepSeek Harness (DSH) — one dsh plugin that mounts the superd hub (runtime selector, roster, per-runtime agents) and joins local foreign-agent runtimes (OMP, Codex, Claude, Pi, Hermes, Antigravity) into the DSH Web UI. Each runtime keeps its native home and session store; the hub only bridges.",
   "type": "module",
   "license": "MIT",
@@ -26,7 +26,8 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
     "./fusion-transport": "./superd-hub/dist/fusion-transport.js",
-    "./a2a": "./superd-hub/dist/a2a-row.js"
+    "./a2a": "./superd-hub/dist/a2a-row.js",
+    "./agents/pi-sdk": "./agent-pi-sdk/dist/world-plugin.js"
   },
   "files": [
     "cordis.patch.yml",
@@ -69,7 +70,11 @@
     "agent-agy-sdk/package.json",
     "agent-agy-sdk/cordis.patch.yml",
     "agent-agy-sdk/bridge",
-    "remote"
+    "remote",
+    "agent-pi-sdk/dist",
+    "agent-pi-sdk/package.json",
+    "agent-pi-sdk/cordis.patch.yml",
+    "agent-pi-sdk/scripts/fetch-sdk-runtime.mjs"
   ],
   "dsh": {
     "bundle": {
@@ -83,7 +88,6 @@
     }
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "0.84.2",
     "zod": "4.4.3",
     "@modelcontextprotocol/sdk": "^1.29.0"
   },
@@ -178,11 +182,11 @@
   "publishConfig": {
     "access": "public"
   },
-  "bundledDependencies": [
-    "@earendil-works/pi-coding-agent"
-  ],
   "homepage": "https://github.com/pgmi-builds/super-dsh",
   "bugs": {
     "url": "https://github.com/pgmi-builds/super-dsh/issues"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "latest"
   }
 }

@@ -207,3 +207,15 @@ test("compact/setThinkingLevel/abort route to the session; close disposes once a
   assert.equal(client.spawned, false);
   assert.throws(() => client.getState(), /closed/);
 });
+
+test('close during CLI startup disposes the eventual native session',async()=>{
+ let release;const fake=fakeSession();setPiSessionFactory(()=>new Promise(resolve=>release=resolve));
+ const client=await PiSessionClient.spawn([], '/workspace',{kind:'create'});const starting=client.ensureStarted();client.close();release(fake.session);
+ await assert.rejects(starting,/closed/);assert.equal(fake.calls.dispose,1);assert.equal(client.spawned,false);
+});
+
+test('a failed CLI launch can retry after the operator repairs the installation',async()=>{
+ let calls=0;const fake=fakeSession();setPiSessionFactory(async()=>{if(++calls===1)throw Error('CLI unavailable');return fake.session;});
+ const client=await PiSessionClient.spawn([], '/workspace',{kind:'create'});
+ await assert.rejects(client.ensureStarted(),/CLI unavailable/);await client.ensureStarted();assert.equal(calls,2);assert.equal(client.spawned,true);client.close();
+});

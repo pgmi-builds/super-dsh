@@ -1,10 +1,9 @@
 /**
  * agent-pi provider — Pi provider plugin for DeepSeek Harness
- * (Super D, SDK line).
+ * (Super D, local CLI line).
  *
  * Replaces the built-in agent loop with an `AgentFactory` that drives pi
- * `AgentSession`s in-process (one `PiSessionClient` per session, through the
- * `@earendil-works/pi-coding-agent` SDK) and bridges the projected wire
+ * `pi --mode rpc` children (one lazy `PiSessionClient` per session) and bridges the projected wire
  * stream into the Dash Agent/Session contracts. Mirrors
  * `@deepseek-ai/dsh-agent-loop`'s creation transaction (prepare → owned
  * storage handle → setup → publish) so the session + agent publish as one
@@ -466,7 +465,7 @@ export class PiProvider extends Service implements AgentFactory {
     // CREATE-shaped lazy shell — zero pi objects until the first prompt.
     const client = await PiSessionClient.spawn([], spawnCwd, blank
       ? { kind: "create", ...(toolset === undefined ? {} : { tools: toolset }) }
-      : { kind: "resume", sessionFile: record.sessionFile }, this.hubFor(id));
+      : { kind: "resume", sessionFile: record.sessionFile, ...(toolset === undefined ? {} : { tools: toolset }) }, this.hubFor(id));
 
     let handle: SessionHandle | undefined;
     let stored: StoredSession | undefined;

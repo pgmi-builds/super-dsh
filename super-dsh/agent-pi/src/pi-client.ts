@@ -1,23 +1,8 @@
 /**
- * PiSessionClient — the SDK-line client seam: one pi `AgentSession` per Dash
- * session, driven in-process (2026-09-17 "sdk" ruling; no sidecar, no
- * `--mode rpc` subprocess).
- *
- * Lifecycle is LAZY by the omp iron law: `spawn()` builds a zero-IO shell and
- * `ensureStarted()` (first real prompt) runs the injected factory — by default
- * `createAgentSession` over the shared ModelRuntime with
- * `SessionManager.create(cwd)` (create) or `SessionManager.open(file)` (resume).
- * pi's native session JSONL materializes at that moment under `~/.pi`; the
- * provider records the file into the mapping once it exists.
- *
- * Public surface mirrors the codex client seam (`spawn` / `on` / `onFailure` /
- * `getState` / `prompt` / `followUp` / `steer` / `setModel` / `abort` /
- * `ensureStarted` / `spawned` / `close`) so the PiAgent port compiles the same
- * way CodexAgent compiles against CodexSdkClient, plus pi-only surfaces
- * (`setThinkingLevel`, `compact` — pi compaction is real and wired).
- *
- * Events flow through `projectSessionEvent` before reaching listeners; pi
- * emits its own terminal `agent_end`, so the client never synthesizes one.
+ * Lazy local-Pi session seam. The default factory launches the installed CLI
+ * through the shared OMP/Pi JSONL transport on first real dispatch. Passive
+ * state reads and unsubmitted drafts never create a native session.
+ * Pi-specific events still pass through projectSessionEvent into DSH logs.
  */
 import { projectSessionEvent, type WireEvent } from "./pi-events.js";
 import { getPiModelRuntime } from "./models.js";
@@ -35,7 +20,8 @@ export interface PiSessionLike {
   prompt(text: string, options?: unknown): Promise<void>;
   steer(text: string): Promise<void>;
   followUp(text: string): Promise<void>;
-  setModel(model: unknown): void;
+  setModel(model: unknown): void | Promise<void>;
+  onFailure?(listener: (error: Error) => void): () => void;
   setThinkingLevel(level: string): void;
   compact(customInstructions?: string): Promise<unknown>;
   abort(): Promise<void>;
@@ -43,44 +29,22 @@ export interface PiSessionLike {
 }
 
 /** How the factory materializes the session. */
-export type PiSessionMode = { kind: "create"; tools?: string[] } | { kind: "resume"; sessionFile: string };
+export type PiSessionMode = { kind: "create"; tools?: string[] } | { kind: "resume"; sessionFile: string; tools?: string[] };
 
 export interface PiSessionConfig {
   cwd: string;
   mode: PiSessionMode;
   hub?: ForeignHubBinding;
+  /** Resolve the final draft/persisted permission only when the CLI starts. */
+  resolveTools?: () => string[] | undefined;
 }
 
 export type PiSessionFactory = (config: PiSessionConfig) => Promise<PiSessionLike>;
 
-/** Default factory: the real SDK, over the shared ModelRuntime. */
-let sessionFactory: PiSessionFactory = async ({ cwd, mode, hub }) => {
-  const sdk = (await import("@earendil-works/pi-coding-agent")) as unknown as {
-    createAgentSession: (options: unknown) => Promise<{ session: PiSessionLike }>;
-    SessionManager: {
-      create(cwd: string, sessionDir?: string, options?: unknown): unknown;
-      open(path: string, sessionDir?: string, cwdOverride?: string): unknown;
-    };
-  };
-  const modelRuntime = await getPiModelRuntime();
-  const sessionManager =
-    mode.kind === "resume" ? sdk.SessionManager.open(mode.sessionFile) : sdk.SessionManager.create(cwd);
-  const extension = await hub?.extensionPath();
-  let resourceLoader: unknown;
-  if (extension !== undefined) {
-    const { DefaultResourceLoader, getAgentDir } = await import('@earendil-works/pi-coding-agent');
-    const loader = new DefaultResourceLoader({ cwd, agentDir: getAgentDir(), additionalExtensionPaths: [extension] });
-    await loader.reload();
-    resourceLoader = loader;
-  }
-  const { session } = await sdk.createAgentSession({
-    modelRuntime,
-    sessionManager,
-    cwd,
-    ...(resourceLoader === undefined ? {} : { resourceLoader }),
-    ...(mode.kind === "create" && mode.tools !== undefined && mode.tools.length > 0 ? { tools: mode.tools } : {}),
-  });
-  return session;
+/** Default factory drives the operator's installed CLI through official RPC. */
+let sessionFactory: PiSessionFactory = async config => {
+  const { PiRpcSession } = await import('./rpc-session.js');
+  return PiRpcSession.create(config);
 };
 
 /** Replace the session factory (tests inject a fake). */
@@ -116,11 +80,11 @@ export class PiSessionClient {
   /**
    * Build the client shell. Zero IO: the factory runs only at
    * `ensureStarted()`. `args` is accepted for omp-seam parity and must be
-   * empty — unknown values fail loud (the SDK line has no spawn flags).
+   * empty — unknown values fail loud (launch arguments are owned by the CLI factory).
    */
   static async spawn(args: string[], cwd: string, mode: PiSessionMode, hub?: ForeignHubBinding): Promise<PiSessionClient> {
     if (args.length > 0) {
-      throw new Error(`PiSessionClient: unsupported spawn arg "${String(args[0])}" (SDK line)`);
+      throw new Error(`PiSessionClient: unsupported spawn arg "${String(args[0])}" (local CLI line)`);
     }
     return new PiSessionClient({ cwd, mode, ...(hub === undefined ? {} : { hub }) });
   }
@@ -166,10 +130,12 @@ export class PiSessionClient {
     this.#usable();
     this.#startPromise ??= (async () => {
       const session = await sessionFactory(this.config);
+      if (this.#closed) { session.dispose(); throw new Error("pi session client is closed"); }
       this.#session = session;
+      session.onFailure?.(error => this.#fail(error));
       session.subscribe((event) => this.#pump(event));
       trace(`session started mode=${this.config.mode.kind} file=${session.sessionFile ?? "none"}`);
-    })();
+    })().catch(error => { this.#startPromise = undefined; throw error; });
     return this.#startPromise;
   }
 
@@ -225,7 +191,7 @@ export class PiSessionClient {
       trace(`set_model: runtime has no ${provider}/${modelId}, ignored`);
       return ok("set_model");
     }
-    this.#session!.setModel(model);
+    await this.#session!.setModel(model);
     trace(`set_model → ${provider}/${modelId}`);
     return ok("set_model");
   }

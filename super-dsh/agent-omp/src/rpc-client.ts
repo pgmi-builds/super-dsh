@@ -77,6 +77,14 @@ type PendingCommand = {
   clear: () => void;
 };
 
+/** Pi shares this protocol but acknowledges readiness via a command, not an OMP ready event. */
+export interface RpcLaunchOptions {
+  executable?: string;
+  prefix?: string[];
+  readiness?: 'event' | 'command';
+  processGroup?: boolean;
+}
+
 export class OmpRpcClient {
   readonly #proc: ChildProcessWithoutNullStreams;
   readonly #listeners = new Set<(event: RpcEvent) => void>();
@@ -94,17 +102,29 @@ export class OmpRpcClient {
   #failure: Error | null = null;
 
   /** Spawn `omp --mode rpc` and resolve once the `ready` handshake arrives. */
-  static async spawn(args: string[] = [], cwd?: string): Promise<OmpRpcClient> {
-    const client = new OmpRpcClient(args, cwd);
+  static async spawn(args: string[] = [], cwd?: string, options: RpcLaunchOptions = {}): Promise<OmpRpcClient> {
+    const client = new OmpRpcClient(args, cwd, options);
+    if (options.readiness === 'command') {
+      // Observe readiness rejection even if launch fails before send resolves.
+      void client.#ready.catch(() => {});
+      try {
+        const response = await client.send({ type: 'get_state' });
+        if (!response.success) throw new Error(`RPC readiness failed: ${response.error ?? 'get_state rejected'}`);
+        client.#readyResolve();
+      } catch (error) {
+        client.close();
+        throw error;
+      }
+    }
     await client.#ready;
     return client;
   }
 
-  private constructor(args: string[], cwd?: string) {
-    this.#proc = spawn(resolveOmpExecutable(), ["--mode", "rpc", ...args], {
+  private constructor(args: string[], cwd?: string, private readonly launch: RpcLaunchOptions = {}) {
+    this.#proc = spawn(launch.executable ?? resolveOmpExecutable(), [...(launch.prefix ?? ["--mode", "rpc"]), ...args], {
       stdio: ["pipe", "pipe", "pipe"],
       // Own process group so teardown can signal omp AND its tool subprocesses.
-      detached: true,
+      detached: launch.processGroup !== false,
       ...(cwd === undefined ? {} : { cwd }),
     });
 
@@ -333,6 +353,18 @@ export class OmpRpcClient {
     this.#killed = true;
     const pid = this.#proc.pid;
     if (pid === undefined) return;
+    if (this.launch.processGroup === false) {
+      // Pi's adapter owns this child only; do not signal an inherited group.
+      if (this.#proc.exitCode !== null || this.#proc.signalCode !== null) return;
+      this.#proc.stdin.end();
+      this.#proc.kill('SIGTERM');
+      this.#killTimer = setTimeout(() => {
+        this.#killTimer = null;
+        if (this.#proc.exitCode === null && this.#proc.signalCode === null) this.#proc.kill('SIGKILL');
+      }, KILL_GRACE_MS);
+      this.#killTimer.unref();
+      return;
+    }
     try {
       process.kill(-pid, "SIGTERM");
     } catch {
