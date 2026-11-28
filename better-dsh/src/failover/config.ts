@@ -1,5 +1,5 @@
 /**
- * The `failover` general-fallback config (host-plane, per-turn latch).
+ * The host-plane ordered fallback settings for failed-turn continuation.
  *
  * Pure module — no `@deepseek-ai/*` value imports, so both the host module and
  * the client half may import it (the client type-only) without dragging a host
@@ -28,7 +28,18 @@ export const FAILOVER_TRIGGER_CODES: Record<string, true> = {
   // Upstream splits MISSING_CREDENTIAL out of AUTH; both are auth-class.
   MISSING_CREDENTIAL: true,
   QUOTA: true,
+  ACCOUNT_QUOTA: true,
   RATE_LIMIT: true,
+  SERVER: true,
+  TIMEOUT: true,
+  TRANSPORT: true,
+  EMPTY_RESPONSE: true,
+  STREAM_CLOSED: true,
+}
+
+/** Permanent failures bypass repeated attempts when an alternative route exists. */
+export const FAILOVER_FAST_CODES: Record<string, true> = {
+  AUTH: true, MISSING_CREDENTIAL: true, QUOTA: true, ACCOUNT_QUOTA: true,
 }
 
 /** The fallback chain: two ordered slots. `''` = not set (skip). */

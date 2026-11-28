@@ -1,7 +1,9 @@
 # model-failover Specification
 
 ## Purpose
-TBD - created by archiving change 2026-09-02-model-failover-settings-surface. Update Purpose after archive.
+Provide ordered model-provider recovery through an explicitly identified new
+native turn after the previous turn fails. The current runtime contract is
+[failed-turn recovery](../failover-new-turn/spec.md).
 
 ## Requirements
 
@@ -17,4 +19,8 @@ The plugin SHALL register a Model Failover row into the Settings > General page 
 #### Scenario: Failover engages on primary failure
 
 - **WHEN** a turn's primary model request fails and a secondary model is configured in the row
-- **THEN** the host-side per-turn waterfall retries via the configured secondary and the outcome is observable in the session
+- **THEN** the failed native turn remains recorded as an error, and the host
+  selects the configured secondary, injects an operational notice and opens a new
+  continuation turn without duplicating the user's prompt
+- **AND** the secondary receives its own prepared prompt/tools and correct
+  request/response attribution; cancellation and newer human intent take priority
