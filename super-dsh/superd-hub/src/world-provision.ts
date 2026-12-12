@@ -38,6 +38,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, s
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { isDeepStrictEqual } from 'node:util'
+import { parseWorldYaml, stringifyWorldYaml } from './world-yaml.js'
 
 const HUB_SCOPE = '@pgmi-builds'
 
@@ -116,29 +118,34 @@ export interface ProvisionWorldOptions {
   host?: { get(name: string): unknown }
 }
 /**
- * Copy the CTX0 profile patch's `ui-settings-general` row (id..next-row) verbatim
- * into a world's patch template. Best-effort: no CTX0 facts or no row → no lines.
+ * Seed the world's general settings from the CTX0 profile patch when present.
+ * Best-effort: no CTX0 facts or no row → no lines.
  */
 function mirrorCtx0SettingsGeneralRow(host?: { get(name: string): unknown }): string[] {
   try {
     const launcher = host?.get('profileContext') as { home?: unknown; name?: unknown } | undefined
     if (launcher === undefined || typeof launcher.home !== 'string' || typeof launcher.name !== 'string') return []
     const patch = readFileSync(join(launcher.home, 'profiles', launcher.name, 'cordis.patch.yml'), 'utf8')
-    const lines = patch.split('\n')
-    const start = lines.findIndex((line) => line.trim() === '- id: ui-settings-general')
-    if (start < 0) return []
-    let end = start + 1
-    while (end < lines.length && !lines[end].startsWith('- id:')) end++
-    while (end > start && lines[end - 1].trim() === '') end--
-    return [
-      '# Mirror of the CTX0 profile patch (ui-settings-general): worlds project the',
-      '# same settings namespace values — the welcome-notice ack rides this row.',
-      ...lines.slice(start, end),
-      '',
-    ]
+    const rows = parseWorldPatch(patch)
+    const matching = rows.filter((entry) => entry.id === 'ui-settings-general')
+    if (matching.length === 0) return []
+    return stringifyWorldYaml(matching).trimEnd().split('\n')
   } catch {
     return [] // best-effort mirror: the notice degrades to today's behavior
   }
+}
+
+/** Parse Loader YAML as data only; reject content that cannot be a patch list. */
+function parseWorldPatch(text: string): Record<string, unknown>[] {
+  let value: unknown
+  try { value = parseWorldYaml(text) }
+  catch { throw new Error('world profile patch is not valid Loader YAML') }
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.some((row) => row === null || typeof row !== 'object' || Array.isArray(row)
+    || (row.id !== undefined && typeof row.id !== 'string'))) {
+    throw new Error('world profile patch must be a list of patch objects')
+  }
+  return value as Record<string, unknown>[]
 }
 
 /**
@@ -172,6 +179,58 @@ function provisionWorldProfileUnchecked(opts: ProvisionWorldOptions): boolean {
   const profileName = opts.profileName ?? 'web'
   const profDir = join(opts.worldHome, 'profiles', profileName)
   mkdirSync(profDir, { recursive: true })
+  const patchPath = join(profDir, 'cordis.patch.yml')
+  const previousPatch = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
+  const existingRows = parseWorldPatch(previousPatch)
+  const hasRow = (id: string) => existingRows.some((row) => row.id === id)
+  const pinnedNames: Record<string, string> = {
+    settings: '@deepseek-ai/dsh-settings', credentials: '@deepseek-ai/dsh-credentials-local',
+    'attachment-local': '@deepseek-ai/dsh-attachment-local', 'shell-env': '@deepseek-ai/dsh-shell-env',
+    'skill-filesystem': '@deepseek-ai/dsh-skill-filesystem',
+  }
+  const homePin = { __jsExpr: 'dshHomePath()' }
+  const pinPatches = Object.entries(pinnedNames).flatMap(([id, name]) => {
+    const matching = existingRows.filter((row) => row.id === id)
+    if (matching.some((row) => row.name !== undefined && row.name !== name)) {
+      throw new Error(`world profile patch has an unexpected name for ${id}`)
+    }
+    const latest = [...matching].reverse().find((row) => Object.hasOwn(row, 'config'))
+    const config = latest === undefined ? {} : latest.config
+    if (typeof config !== 'object' || config === null || Array.isArray(config) || Object.hasOwn(config, '__jsExpr')) {
+      throw new Error(`world profile patch has an unsupported config for ${id}`)
+    }
+    if (isDeepStrictEqual((config as Record<string, unknown>).dshHome, homePin)) return []
+    return [{ id, config: { ...config, dshHome: homePin } }]
+  })
+  const additions = [
+    ...(pinPatches.length ? stringifyWorldYaml(pinPatches).trimEnd().split('\n') : []),
+    ...(!hasRow('webserver') ? ['- id: webserver', '  disabled: true', '  config:', '    host: 127.0.0.1', '    port: 0'] : []),
+    ...(!hasRow('hmr') ? ['- id: hmr', '  disabled: true'] : []),
+    ...(!hasRow('web-runtime') ? ['- id: web-runtime', '  disabled: true'] : []),
+    ...(!hasRow('client-hmr') ? ['- id: client-hmr', '  disabled: true'] : []),
+    ...(!hasRow('ui-settings-general') ? mirrorCtx0SettingsGeneralRow(opts.host) : []),
+  ]
+  const added = additions.length === 0 ? '' : additions.join('\n') + '\n'
+  // The Editor writes an empty sequence as `[]`; replace only its standalone
+  // token, leaving document markers and comments untouched, before appending.
+  const prefix = added !== '' && existingRows.length === 0
+    ? previousPatch.replace(/^\[[ \t]*\](?=[ \t]*(?:#.*)?\r?$)/m, '')
+    : previousPatch
+  // A YAML document end marker must remain after all appended patches.
+  const ends = [...prefix.matchAll(/^\.\.\.(?=[ \t]*(?:#.*)?\r?$)/gm)]
+  if (ends.length > 1) throw new Error('world profile patch has multiple document end markers')
+  const endAt = ends[0]?.index ?? prefix.length
+  const beforeEnd = prefix.slice(0, endAt)
+  const newline = previousPatch.includes('\r\n') ? '\r\n' : '\n'
+  const candidate = added === '' ? previousPatch
+    : beforeEnd + (beforeEnd && !beforeEnd.endsWith('\n') ? newline : '') + added.replace(/\n/g, newline) + prefix.slice(endAt)
+  if (added !== '') {
+    const combined = parseWorldPatch(candidate)
+    const appended = parseWorldPatch(added)
+    if (!isDeepStrictEqual(combined, [...existingRows, ...appended])) {
+      throw new Error('world profile patch cannot be extended without changing existing entries')
+    }
+  }
   writeFileSync(
     join(profDir, 'package.json'),
     JSON.stringify(
@@ -196,38 +255,7 @@ function provisionWorldProfileUnchecked(opts: ProvisionWorldOptions): boolean {
   // off, and — T-D — the webui rows `web-runtime`/`client-hmr` off: a world's
   // composition is a spawn-time fact and must not be re-derived), exactly
   // mirroring worldMountPatches.
-  writeFileSync(
-    join(profDir, 'cordis.patch.yml'),
-    [
-      '# Per-world home pinning (dshHomePath is this tree\'s nested home).',
-      ...['settings', 'credentials', 'attachment-local', 'shell-env', 'skill-filesystem'].flatMap(
-        (id) => [`- id: ${id}`, '  config:', '    dshHome: !!js dshHomePath()'],
-      ),
-      '# Zero-listener posture (0.1.7): persisted so hmr/launcher recomposition',
-      '# cannot re-enable the world\'s own listener (default port 3080).',
-      '- id: webserver',
-      '  disabled: true',
-      '  config:',
-      '    host: 127.0.0.1',
-      '    port: 0',
-      '- id: hmr',
-      '  disabled: true',
-      '# Webui-less posture (T-D): the world page rows stay off across any',
-      '# recomposition — worlds are pure data planes, `/hub` is the sole entry.',
-      '- id: web-runtime',
-      '  disabled: true',
-      '- id: client-hmr',
-      '  disabled: true',
-      // Native settings namespaces project their values from the composition
-      // row, not a mutable store: without this mirror every world reads
-      // `ui-settings-general` as UNACKNOWLEDGED and the native Preview Notice
-      // mounts (its Continue cannot save — the read-back projects the same
-      // composition). Mirror the CTX0 row verbatim so worlds see what ctx0
-      // sees; upstream version bumps flow through automatically.
-      ...mirrorCtx0SettingsGeneralRow(opts.host),
-      '',
-    ].join('\n'),
-  )
+  if (added !== '' || !existsSync(patchPath)) writeFileSync(patchPath, candidate)
   // @pgmi-builds links, plugin-add shape: adapter + hub into the world
   // profile's OWN node_modules (resolveBundleDir consults the profile
   // directory; the local-physical leg of the widened host table consumes

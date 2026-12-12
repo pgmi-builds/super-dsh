@@ -125,3 +125,24 @@ test("resume re-validates the recorded cwd and refuses a vanished directory", as
     /its recorded working directory no longer exists/,
   );
 });
+
+
+test("createFromData closes a conversation-bearing orphan", async () => {
+  const home = mkdtempSync(join(tmpdir(), "superd-pi-data-"));
+  const ctx = providerContext(home);
+  const provider = new PiProvider(ctx);
+  let closed = 0;
+  const data = { header: { id: "orphan", cwd: home }, readEvents: async () => [{ type: "turn/start", data: { turn: 1 } }], close: async () => { closed++; } };
+  await assert.rejects(() => provider.createFromData(ctx, data, { mode: "restore" }), /no pi session is recorded/);
+  assert.equal(closed, 1);
+});
+
+test("createFromData closes rejected native forks", async () => {
+  const home = mkdtempSync(join(tmpdir(), "superd-pi-data-"));
+  const ctx = providerContext(home);
+  const provider = new PiProvider(ctx);
+  let closed = 0;
+  const data = { header: { id: "child", cwd: home, parentSession: "parent" }, readEvents: async () => [], close: async () => { closed++; } };
+  await assert.rejects(() => provider.createFromData(ctx, data, { mode: "create" }), /no native session fork/);
+  assert.equal(closed, 1);
+});

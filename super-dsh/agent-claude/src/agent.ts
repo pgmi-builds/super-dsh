@@ -58,7 +58,7 @@ import type {
   TurnEndReason,
   UserMessage,
 } from "@deepseek-ai/dsh-session";
-import { canonicalHeader, headerEquals } from "@deepseek-ai/dsh-session";
+import { canonicalHeader, headerEquals } from "@deepseek-ai/dsh-session-store";
 import type { AssistantMessage, AssistantStreamRecord, ContentBlock, StreamChunk, TokenUsage } from "@deepseek-ai/dsh-llm";
 import {
   LlmAttemptId,

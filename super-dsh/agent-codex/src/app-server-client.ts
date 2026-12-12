@@ -553,6 +553,7 @@ export class CodexAppServerClient {
       delete childEnv.CODEX_INTERNAL_ORIGINATOR_OVERRIDE;
       delete childEnv.CODEX_APP_TOOLS_PIPE_PATH;
       transport = transportFactory({
+        ...(launch.command === undefined ? {} : { command: launch.command }),
         ...(this.#options.cwd === undefined ? {} : { cwd: this.#options.cwd }),
         ...(this.#options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: this.#options.requestTimeoutMs }),
         ...(this.#options.worldHome === undefined ? {} : { worldHome: this.#options.worldHome }),

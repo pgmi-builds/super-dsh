@@ -14,9 +14,9 @@
  *
  * Behavior (identical to the inheritance spike's matrix):
  * - resolve/stat/readText on scheme paths → resolver-dereferenced virtual
- *   content (file-type schemes only; ctx:///agent:///skill:// answer the
+ *   content (file-type schemes only; ctx:///skill:// answer the
  *   structured `CTX_SESSION_LAYER` boundary error — they need live-agent
- *   semantics: ctx:///agent:// read session state, and skill:// must consult
+ *   semantics: ctx:// reads session state, and skill:// must consult
  *   the host skill registry's LAYERED catalog (project/user/preset roots,
  *   scan depth, rank merge — business logic owned by `dsh-skill-filesystem`),
  *   which resolves only against a calling agent's scope. The web profile
@@ -41,7 +41,7 @@ function isSchemePath(path: string): boolean {
 }
 
 function isSessionLayerScheme(path: string): boolean {
-  return path.startsWith('ctx://') || path.startsWith('agent://') || path.startsWith('skill://')
+  return path.startsWith('ctx://') || path.startsWith('skill://')
 }
 
 function sessionLayerError(url: string): UrlSchemesError {
@@ -72,11 +72,6 @@ export function buildFsLayerResolver(
   resolver.register('ctx', {
     async resolve(_env: unknown, path: string): Promise<string> {
       throw sessionLayerError(`ctx://${path}`)
-    },
-  })
-  resolver.register('agent', {
-    async resolve(_env: unknown, path: string): Promise<string> {
-      throw sessionLayerError(`agent://${path}`)
     },
   })
   return resolver

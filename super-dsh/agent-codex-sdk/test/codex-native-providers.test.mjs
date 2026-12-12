@@ -174,6 +174,9 @@ test("the per-provider catalog lives in the world home and holds exactly that pr
   const home = codexHome(TWO_PROVIDERS, CATALOG);
   const worldHome = mkdtempSync(join(tmpdir(), "superd-codex-world-"));
   const entry = readNativeProviders(home).find((candidate) => candidate.active);
+  const template = { slug: "native", display_name: "Native", base_instructions: "instructions",
+    supported_reasoning_levels: [], shell_type: "default", visibility: "list", supported_in_api: true,
+    priority: 1, support_verbosity: false, truncation_policy: { mode: "tokens", limit: 1000 }, experimental_supported_tools: [] };
   const path = writeProviderCatalog(worldHome, home, {
     id: entry.id,
     label: entry.label,
@@ -181,7 +184,7 @@ test("the per-provider catalog lives in the world home and holds exactly that pr
     protocol: entry.protocol,
     auth: entry.auth,
     models: entry.models.map((id) => ({ id })),
-  });
+  }, template);
   assert.equal(path, providerCatalogPath(worldHome, "zhipu-cn"));
   // Written into OUR tree: `~/.codex` is read-only for this adapter now.
   assert.ok(path.startsWith(worldHome));

@@ -2,7 +2,7 @@
 
 - Format: `scheme://<path>[:selector]`.
 - Compatibility: Supported anywhere a filesystem path is accepted across `read`, `write`, `grep`, and `glob`.
-- `skill://`, `agent://`, `ctx://`, `dsh://`, `dvc://`, `http(s)://`.
+- `skill://`, `ctx://`, `dsh://`, `dvc://`, `http(s)://`.
 - Reading scheme:// lists available surfaces/help for that scheme.
 
 **Selectors:**
@@ -13,7 +13,6 @@
 
 **Schemes:**
 - `skill://<name>[/<file>]` — a registered skill's files; first level = skill names.
-- `agent://[<id>[/transcript]]` — agent roster / a LIVE agent's transcript.
 - `dsh://docs[/<doc>]` and `dsh://config` — harness docs / live resolved config.
 - `ctx://session/<face>` — THIS session's own log; faces: `transcript`, `compactions`, `compactions[<label|n>]`, `thinking`, `system`, `user_prompts[n]`, `tool_calls[n]`, `agent_responses[n]`.
 - `dvc://<device>` — device registry; devices: `ast_edit`, `ast_grep`, `browser`, `lsp`; `write` executes.

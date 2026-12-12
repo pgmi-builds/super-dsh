@@ -9,10 +9,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { appendFileSync, cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { spawnWorld, registerHostMount, worldServerOf, worldMountPatches } from '../dist/index.js'
-import { WorldWebServer } from '../dist/world-web-server.js'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 
 const REPO = join(new URL('../../..', import.meta.url).pathname)
+const PACKAGE = process.env.SUPERD_TEST_PACKAGE ?? join(REPO, 'super-dsh')
+const fromPackage = createRequire(join(PACKAGE, 'superd-hub', 'package.json'))
+const { spawnWorld, registerHostMount, worldServerOf, worldMountPatches } = await import(pathToFileURL(join(PACKAGE, 'superd-hub/dist/index.js')))
+const { WorldWebServer } = await import(pathToFileURL(join(PACKAGE, 'superd-hub/dist/world-web-server.js')))
 const HOME = process.env.SUPERD_TEST_HOME ?? join(REPO, '.tests', 'hub-mount-test-home')
 // The world's webRuntime trusted-host extras derive from this env (world-entry);
 // pin the neutral no-extras shape for the deterministic assertion below.
@@ -30,7 +34,7 @@ async function waitFor(check, timeoutMs = 5000) {
   }
 }
 
-test('a world composes as a webui-less data plane — webui rows disabled, virtual server silent, data plane intact', async () => {
+test('a world composes as a webui-less data plane — webui rows disabled, virtual server silent, data plane intact', async (t) => {
   // PROD SHAPE: the world tree lives under `<home>/agents/<label>` — OUTSIDE
   // the host table's profiles tree — so row imports must ride the linked-root
   // route (spec §2.1), exactly like a consumer machine's world.
@@ -45,8 +49,8 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
   const scopeDir = join(WORLD_HOME, 'profiles', PROFILE, 'node_modules', '@pgmi-builds')
   mkdirSync(scopeDir, { recursive: true })
   for (const [name, target] of [
-    ['agent-omp', join(REPO, 'super-dsh', 'agent-omp')],
-    ['superd-hub', join(REPO, 'super-dsh', 'superd-hub')],
+    ['agent-omp', join(PACKAGE, 'agent-omp')],
+    ['superd-hub', join(PACKAGE, 'superd-hub')],
   ]) {
     const dst = join(scopeDir, name)
     rmSync(dst, { recursive: true, force: true })
@@ -59,7 +63,9 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
     join(WORLD_HOME, 'profiles', PROFILE, 'cordis.patch.yml'),
     ['# test-home pinning (provision parity): keep the world out of prod homes.',
       ...['settings', 'credentials', 'attachment-local', 'shell-env', 'skill-filesystem']
-        .flatMap((id) => [`- id: ${id}`, '  config:', `    dshHome: ${HOME}`]),
+        .flatMap((id) => [`- id: ${id}`, '  config:', `    dshHome: ${HOME}`, ...(id === 'attachment-local' ? ['    maxImageBytes: 4321'] : [])]),
+      '- id: web-runtime', '  disabled: true',
+      '- id: client-hmr', '  disabled: true',
       '',
     ].join('\n'),
   )
@@ -68,8 +74,8 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
   // context with PluginPackages + profileContext facts) and lets spawnWorld
   // widen it (spec §2.1) — the profiles-level farm projection is gone, and
   // the profile-local @pgmi-builds links below serve the local-physical leg.
-  const { createRuntimeResolution, loadProfile, PluginPackages } = await import('@deepseek-ai/dsh-app-boot')
-  const { Context } = await import('@deepseek-ai/cordis')
+  const { createRuntimeResolution, loadProfile, PluginPackages } = await import(pathToFileURL(fromPackage.resolve('@deepseek-ai/dsh-app-boot')))
+  const { Context } = await import(pathToFileURL(fromPackage.resolve('@deepseek-ai/cordis')))
   // The host's OWN profile: a minimal empty-bundles profile in the host tree
   // (installation-only resolution), like a bare consumer's ctx0.
   mkdirSync(join(HOME, 'profiles', 'host-min'), { recursive: true })
@@ -101,9 +107,14 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
     profileName: PROFILE,
     installAnchor: ANCHOR,
     home: WORLD_HOME,
+    dataHome: WORLD_HOME,
     host,
     extraPatches: worldMountPatches('omp'),
   })
+  t.after(async () => { await ctxW.fiber.dispose(); dropMount() })
+  const disabledBeforeSave = [...ctxW.loader.entries()]
+    .filter(entry => entry.disabled && worldMountPatches('omp').some(patch => patch.id === entry.options.id && patch.disabled === true))
+    .map(entry => entry.options.id)
 
   const webServer = worldServerOf('omp')
   assert.equal(webServer instanceof WorldWebServer, true, 'the world root got the virtual webServer')
@@ -114,6 +125,7 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
   await waitFor(() => ctxW.get('connection') !== undefined)
   assert.notEqual(ctxW.get('connection'), undefined, 'the world connection (data plane) is live')
   assert.notEqual(ctxW.get('typertGateway'), undefined, 'the world gateway is live')
+  assert.equal(ctxW.get('attachments').root, join(HOME, 'attachments', 'v1'), 'the explicit pre-existing override really controls the attachment path')
   assert.equal(ctxW.get('webRuntime'), undefined, 'no obsolete runtime synthesis')
   assert.notEqual(ctxW.get('webStartup'), undefined, 'native startup facts remain composed')
 
@@ -134,10 +146,49 @@ test('a world composes as a webui-less data plane — webui rows disabled, virtu
   assert.match(rowBlock('superd-world-mount'), /name: '@pgmi-builds\/superd-hub\/world'/, 'the mount row is present')
   assert.equal(composed.includes('superd-web-trust'), false, 'the world page-trust row is gone')
 
+  const attachmentRow = [...ctxW.loader.entries()].find(entry => entry.options.id === 'attachment-local')
+  await ctxW.get('configEditor').editRow(attachmentRow, raw => ({ ...raw, maxImageBytes: 5432 }))
+  assert.equal(ctxW.get('attachments').imageLimits.maxImageBytes, 5432, 'the real Editor changed the unrelated setting')
+  // RC1 projects the preview acknowledgement through this Host config row.
+  const settings = ctxW.get('settings')
+  const notice = settings.describe().find(row => row.ns === 'ui-settings-general')
+  assert.ok(notice, 'the world exposes the native welcome acknowledgement form')
+  await settings.mutate('ui-settings-general', [{ op: 'set', path: ['welcomeNoticeVersion'], value: '2026-09-28.1' }], notice.revision)
+  assert.equal(settings.describe().find(row => row.ns === 'ui-settings-general')?.value.welcomeNoticeVersion, '2026-09-28.1')
+  assert.equal(ctxW.get('webRuntime'), undefined, 'saving does not re-enable world UI')
+  const afterSave = [...ctxW.loader.entries()]
+  for (const id of disabledBeforeSave) {
+    const row = afterSave.find(entry => entry.options.id === id)
+    assert.ok(row?.disabled, `${id} stays disabled after acknowledgement`)
+  }
+  assert.ok(afterSave.find(entry => entry.options.id === 'superd-world-mount')?.fiber, 'world mount stays active')
+  assert.deepEqual(afterSave.find(entry => entry.options.id === 'modules')?.options.inject, ['webServer'], 'module loading stays parked')
+  assert.equal(worldServerOf('omp'), webServer, 'world virtual server survives the edit')
+  assert.equal(afterSave.filter(entry => entry.options.id === 'superd-world-mount').length, 1, 'world mount is not duplicated')
+
+  const patchPath = join(WORLD_HOME, 'profiles', PROFILE, 'cordis.patch.yml')
+  appendFileSync(patchPath, '\n- id: preserved-user-row\n  disabled: true\n')
+  const editorPatch = readFileSync(patchPath, 'utf8')
+  await ctxW.fiber.dispose()
+  const { provisionWorldProfile } = await import(pathToFileURL(join(PACKAGE, 'superd-hub/dist/world-provision.js')))
+  assert.equal(provisionWorldProfile({ key: 'omp', adapterPkg: '@pgmi-builds/agent-omp', worldHome: WORLD_HOME, profileName: PROFILE, host }), true)
+  assert.ok(readFileSync(patchPath, 'utf8').startsWith(editorPatch), 'Editor output remains an exact prefix')
+  assert.match(readFileSync(patchPath, 'utf8'), /- id: preserved-user-row\n  disabled: true/)
+  const reprovisionedPatch = readFileSync(patchPath, 'utf8')
+  assert.equal(provisionWorldProfile({ key: 'omp', adapterPkg: '@pgmi-builds/agent-omp', worldHome: WORLD_HOME, profileName: PROFILE, host }), true)
+  assert.equal(readFileSync(patchPath, 'utf8'), reprovisionedPatch, 'reprovisioning is idempotent')
+  const restarted = await spawnWorld({ appName: PROFILE, profileName: PROFILE, installAnchor: ANCHOR, home: WORLD_HOME, dataHome: WORLD_HOME, host, extraPatches: worldMountPatches('omp') })
+  t.after(() => restarted.fiber.dispose())
+  assert.equal(restarted.get('settings').describe().find(row => row.ns === 'ui-settings-general')?.value.welcomeNoticeVersion, '2026-09-28.1')
+  assert.equal(restarted.get('attachments').root, join(WORLD_HOME, 'attachments', 'v1'), 'the live attachment store uses the world home after provisioning')
+  assert.equal(restarted.get('attachments').imageLimits.maxImageBytes, 5432, 'reprovision preserves the Editor change')
+  const restartedRows = [...restarted.loader.entries()]
+  for (const id of disabledBeforeSave) assert.ok(restartedRows.find(entry => entry.options.id === id)?.disabled, `${id} stays disabled after restart`)
+  assert.equal(restartedRows.filter(entry => entry.options.id === 'superd-world-mount').length, 1)
+  assert.ok(worldServerOf('omp') instanceof WorldWebServer)
+
   // Give the world tree time to compose (the retired machinery used to land
   // page translations within this window), then pin the negatives: the
   // virtual server served nothing and stored nothing.
   await new Promise((resolve) => setTimeout(resolve, 300))
-  await ctxW.fiber.dispose()
-  dropMount()
 })

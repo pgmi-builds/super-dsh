@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { failoverHarness, MockAdapter, textResponse, failure, prompt, endings } from './helpers/failover-harness.ts'
 
 describe('failed-turn provider recovery', () => {
@@ -8,11 +9,17 @@ describe('failed-turn provider recovery', () => {
     const a = new MockAdapter([failure()]); const b = new MockAdapter([textResponse('Recovered on B')])
     h.host.llm.registerAdapter(['primary'], a); h.host.llm.registerAdapter(['fallback'], b)
     h.host.systemPrompt.section({ name: 'model-rules', order: 10, text: c => `RULES-FOR-${c.modelSelection?.provider}` })
-    for (const provider of ['primary', 'fallback']) h.host.tools.register(defineContentToolFixture({ name: `${provider}_only`, description: provider, parameters: {}, execute: async () => [{ type: 'text', text: 'unused' }] }), { when: c => c.modelSelection.provider === provider })
+    const providerTools = new NativeToolRegistry()
+    for (const provider of ['primary', 'fallback']) providerTools.register(defineContentToolFixture({ name: `${provider}_only`, description: provider, parameters: {}, execute: async () => [{ type: 'text', text: 'unused' }] }))
     const agent = await h.create()
+    const included = h.host.tools.include({
+      get: (name, scope) => scope === agent && name !== `${agent.model.current()?.provider}_only` ? undefined : providerTools.get(name, scope),
+      getAll: scope => scope === agent ? providerTools.getAll(scope).filter(tool => tool.name === `${agent.model.current()?.provider}_only`) : providerTools.getAll(scope),
+    })
     try {
       await prompt(agent)
       expect(endings(agent)).toEqual(['error', 'completed'])
+      expect(a.requests[0]!.tools?.map(tool => tool.name)).toEqual(['primary_only'])
       expect(b.requests).toHaveLength(1)
       expect(b.requests[0]!.tools?.map(tool => tool.name)).toEqual(['fallback_only'])
       expect(JSON.stringify(b.requests[0]!.messages)).toContain('RULES-FOR-fallback')
@@ -20,7 +27,7 @@ describe('failed-turn provider recovery', () => {
       expect(events.filter(e => e.type === 'user/message' && e.data.source.kind === 'user')).toHaveLength(1)
       expect(events.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'retry' ? [e.data.content] : [])).toEqual([[]])
       expect(events.filter(e => e.type === 'assistant/message').at(-1)?.data.message.source.provider).toBe('fallback')
-    } finally { await h.dispose() }
+    } finally { included(); await h.dispose() }
   })
   it('recovers account-quota failures rather than waiting for manual empty-prompt eligibility', async () => {
     const h = await failoverHarness()

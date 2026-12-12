@@ -36,18 +36,18 @@ import type {
   AgentOptions,
   AgentSetup,
   CreateAgentOptions,
+  CreateAgentFromDataOptions,
   ResumeAgentOptions,
 } from "@deepseek-ai/dsh-agent";
 import type { AdapterRegistrationHandle, LlmRuntime } from "@deepseek-ai/dsh-llm";
 import {
-  SessionLogOffset,
-  SessionPreparation,
-  interruptedTurnClosers,
   type Session,
   type SessionEvent,
   type SessionId,
 } from "@deepseek-ai/dsh-session";
-import type { SessionHandle, SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import { SessionPreparation } from "@deepseek-ai/dsh-session-store";
+import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import type { SessionData } from "@deepseek-ai/dsh-session-data";
 import { PiSessionClient } from "./pi-client.js";
 import { PiAgent, type PiAgentRuntimeInfo } from "./agent.js";
 import { PiLlmAdapter } from "./adapter.js";
@@ -57,6 +57,7 @@ import { sessionRecord, upsertSession } from "./session-map.js";
 import { warmPiCatalog, readPiModelCatalog, piProviderIds, resolvePiSelection, PI_PROVIDER_ID, configurePiSdkHome } from "./models.js";
 import { defaultPermissionPreset, envApprovalMode, piToolset, presetFromEvents } from "./permission.js";
 import { trace } from "./knobs.js";
+import { acquireSessionData, raceCancellation, withStartupOwner } from "./session-data-lifecycle.js";
 
 /** Realpath of a recorded cwd, accepted only when it names an existing directory. */
 function validatedCwd(cwd: string | undefined): string | undefined {
@@ -69,21 +70,17 @@ function validatedCwd(cwd: string | undefined): string | undefined {
   }
 }
 
-/** An owned write handle plus the count of events already stored through it. */
-interface StoredSession {
-  readonly handle: SessionHandle;
-  storedCount: number;
-}
-
 /** Open a read handle, pull the complete stored log, close. */
 async function readStoredEvents(
   persistence: SessionPersistence,
   id: SessionId,
   signal?: AbortSignal,
 ): Promise<readonly SessionEvent[]> {
-  const handle = await persistence.open(id, "read", signal === undefined ? {} : { signal });
+  const open = () => persistence.open(id, "read", signal === undefined ? {} : { signal });
+  const handle = signal === undefined ? await open() : await acquireSessionData(open, signal);
   try {
-    return (await handle.read(0, undefined, signal === undefined ? {} : { signal })).events;
+    const reading = handle.read(0, undefined, signal === undefined ? {} : { signal });
+    return (signal === undefined ? await reading : await raceCancellation(reading, signal)).events;
   } finally {
     await handle.close();
   }
@@ -114,7 +111,7 @@ export class PiProvider extends Service implements AgentFactory {
    * cannot resolve the service at apply time and the push never fires — the
    * picker keeps advertising a model no adapter in this world serves.
    */
-  static inject: string[] = ["agents", "sessions", "llm", "agentDefaultModel", "settings"];
+  static inject: string[] = ["agents", "sessions", "sessionData", "llm", "agentDefaultModel", "settings"];
 
   /** Plain holder — prevents Cordis re-tracing the factory's ctx through a caller shadow. */
   private readonly runtime: { ctx: Context };
@@ -186,24 +183,6 @@ export class PiProvider extends Service implements AgentFactory {
       throw new Error(`cannot ${op} a pi session: session persistence is not configured`);
     }
     return persistence;
-  }
-
-  /**
-   * Take a fresh session's write ownership. Nothing is appended here: the
-   * constructor seed (which never re-emits through `session/event`) is stored
-   * by `appendUnstoredSuffix` at the publication commit point, so a failed or
-   * cancelled setup closes an unmaterialized handle and leaves no residue.
-   */
-  private async createStoredSession(
-    persistence: SessionPersistence,
-    session: Session,
-    signal?: AbortSignal,
-  ): Promise<StoredSession> {
-    const handle = await persistence.create(session.header, {
-      inheritedEventCount: session.inheritedEventCount,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    return { handle, storedCount: 0 };
   }
 
   /**
@@ -342,6 +321,10 @@ export class PiProvider extends Service implements AgentFactory {
   }
 
   async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    return withStartupOwner(ownerCtx, options.signal, (signal) => this.createAgentOwned(ownerCtx, { ...options, signal }));
+  }
+
+  private async createAgentOwned(ownerCtx: Context, options: CreateAgentOptions & { signal: AbortSignal }): Promise<AgentHandle> {
     const loopCtx = this.runtime.ctx;
     const id = options.sessionId;
     const meta = options.meta ?? {};
@@ -357,7 +340,7 @@ export class PiProvider extends Service implements AgentFactory {
       );
     }
 
-    const persistence = this.requirePersistence("create");
+    this.requirePersistence("create");
 
     // The toolset is pinned at session creation and the Dash session does
     // not exist yet at this point, so the effective preset cannot come from
@@ -376,15 +359,13 @@ export class PiProvider extends Service implements AgentFactory {
       ...(toolset === undefined ? {} : { tools: toolset }),
     }, this.hubFor(id), { worldHome: this.stateDir, onRuntimeReady: this.runtimeReady });
 
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-      ...(meta === undefined ? {} : { meta }),
-      ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
-    }));
-    let stored: StoredSession | undefined;
+    let data: SessionData | undefined;
+    let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      stored = await this.createStoredSession(persistence, preparation.session, options.signal);
+      data = await acquireSessionData(() => loopCtx.sessionData.create(id, meta, options), options.signal);
+      options.signal.throwIfAborted();
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "create" }));
       // Identity record BEFORE publication: the DSH id → pi session file
       // pairing (sessionFile null until the first prompt) is what resume
       // resolves.
@@ -406,20 +387,25 @@ export class PiProvider extends Service implements AgentFactory {
         client,
         "startup",
         { enterSession: true, preparation },
-        stored,
+        data,
         this.agentRuntime(client),
+        options.signal,
       );
     } catch (error) {
       trace(`create ${id} THREW: ${String(error)}`);
       client.close();
-      if (!handedOff) await stored?.handle.close().catch(() => { });
+      if (!handedOff) await data?.close().catch(() => { });
       throw error;
     } finally {
-      if (!handedOff) preparation[Symbol.dispose]();
+      if (!handedOff) preparation?.[Symbol.dispose]();
     }
   }
 
   async resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+    return withStartupOwner(ownerCtx, options.signal, (signal) => this.resumeOwned(ownerCtx, { ...options, signal }));
+  }
+
+  private async resumeOwned(ownerCtx: Context, options: ResumeAgentOptions & { signal: AbortSignal }): Promise<AgentHandle> {
     const loopCtx = this.runtime.ctx;
     const id = options.resumeSessionId;
 
@@ -475,28 +461,14 @@ export class PiProvider extends Service implements AgentFactory {
       ? { kind: "create", ...(toolset === undefined ? {} : { tools: toolset }) }
       : { kind: "resume", sessionFile: record.sessionFile }, this.hubFor(id), { worldHome: this.stateDir, onRuntimeReady: this.runtimeReady });
 
-    let handle: SessionHandle | undefined;
-    let stored: StoredSession | undefined;
+    let data: SessionData | undefined;
     let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      // Taking write ownership FIRST excludes a concurrent resume of the
-      // same id (a live agent's handle holds the claim in this process).
-      handle = await persistence.open(id, "write", options.signal === undefined ? {} : { signal: options.signal });
-      // Crash repair belongs to the agent layer: an interrupted final turn
-      // receives synthetic closers appended through the same handle.
-      const cold = await handle.read(0, undefined, options.signal === undefined ? {} : { signal: options.signal });
-      const closers = interruptedTurnClosers(cold.events);
-      if (closers.length > 0) await handle.append(closers);
-      preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-        seed: [...cold.events, ...closers],
-        meta: structuredClone(handle.header),
-        inheritedEventCount: handle.inheritedEventCount,
-        eventState: cold.eventState,
-      }));
-      stored = { handle, storedCount: cold.events.length + closers.length };
-      trace(`resume id=${id} seeded ${cold.events.length} events (+${closers.length} closers)`);
-      handle = undefined; // ownership passes to setupAndPublish
+      data = await acquireSessionData(() => loopCtx.sessionData.open(id, { mode: "write", signal: options.signal }), options.signal);
+      options.signal.throwIfAborted();
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "restore" }));
+      await data.flush();
       this.followSessionFile(id, client);
       handedOff = true;
       return await setupAndPublish(
@@ -509,13 +481,69 @@ export class PiProvider extends Service implements AgentFactory {
         client,
         "resume",
         { enterSession: true, preparation },
-        stored,
+        data,
         this.agentRuntime(client),
+        options.signal,
       );
     } catch (error) {
       trace(`resume ${id} THREW: ${String(error)} | stack=${error instanceof Error ? error.stack?.slice(0, 400) : "n/a"}`);
       client.close();
-      if (!handedOff) await handle?.close().catch(() => { });
+      if (!handedOff) await data?.close().catch(() => { });
+      throw error;
+    } finally {
+      if (!handedOff) preparation?.[Symbol.dispose]();
+    }
+  }
+
+  async createFromData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    let handedOver = false;
+    try {
+      return await withStartupOwner(ownerCtx, options.signal, (signal) => {
+        handedOver = true;
+        return this.createFromDataOwned(ownerCtx, data, { ...options, signal });
+      });
+    } catch (error) {
+      if (!handedOver) await data.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  private async createFromDataOwned(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions & { signal: AbortSignal }): Promise<AgentHandle> {
+    const loopCtx = this.runtime.ctx;
+    const id = data.header.id;
+    let client: PiSessionClient | undefined;
+    let preparation: SessionPreparation | undefined;
+    let handedOff = false;
+    try {
+      options.signal?.throwIfAborted();
+      const events = await raceCancellation(data.readEvents(), options.signal);
+      options.signal?.throwIfAborted();
+      const record = sessionRecord(this.home, String(id));
+      if (data.header.parentSession !== undefined) {
+        throw new Error(`cannot create session "${id}" onto the Pi provider: pi has no native session fork`);
+      }
+      if (options.mode === "restore" && record === undefined && hasConversationContent(events)) {
+        throw new Error(`cannot resume session "${id}": no pi session is recorded for this Dash session id`);
+      }
+      const blank = options.mode === "create" || record?.sessionFile == null;
+      const cwd = blank ? validatedCwd(options.mode === "create" ? data.header.cwd : record?.cwd ?? data.header.cwd) ?? process.cwd() : validatedCwd(record?.cwd);
+      if (cwd === undefined) throw new Error(`cannot resume session "${id}": its recorded working directory no longer exists`);
+      const preset = envApprovalMode() ?? record?.preset ?? presetFromEvents(events) ?? defaultPermissionPreset(loopCtx);
+      const toolset = piToolset(preset);
+      client = await PiSessionClient.spawn([], cwd, blank
+        ? { kind: "create", ...(toolset === undefined ? {} : { tools: toolset }) }
+        : { kind: "resume", sessionFile: record!.sessionFile! }, this.hubFor(id), { worldHome: this.stateDir, onRuntimeReady: this.runtimeReady });
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: options.mode }));
+      if (options.mode === "restore") await data.flush();
+      if (options.mode === "create") upsertSession(this.home, String(id), { sessionFile: null, cwd, createdAt: Date.now(), preset: preset ?? null });
+      this.followSessionFile(id, client);
+      handedOff = true;
+      return await setupAndPublish(loopCtx, ownerCtx, id, this.sessionAgentOptions(options.agentOptions), options.setup,
+        preparation.session, client, options.mode === "create" ? "startup" : "resume",
+        { enterSession: true, preparation }, data, this.agentRuntime(client), options.signal);
+    } catch (error) {
+      client?.close();
+      if (!handedOff) await data.close().catch(() => { });
       throw error;
     } finally {
       if (!handedOff) preparation?.[Symbol.dispose]();
@@ -556,21 +584,9 @@ export class PiProvider extends Service implements AgentFactory {
 }
 
 /**
- * Durable flush of the session's pre-publication suffix. Constructor seed
- * markers and setup-window events never re-emit through `session/event`, so
- * publication must push them through the handle before live events start
- * routing into it. Advances by what was stored.
- */
-async function appendUnstoredSuffix(stored: StoredSession, session: Session): Promise<void> {
-  const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
-  if (suffix.length > 0) await stored.handle.append(suffix);
-  stored.storedCount += suffix.length;
-}
-
-/**
- * Shared creation/resume transaction: build the agent over the prepared
- * session, run unpublished setup, flush the unstored suffix, and publish both
- * in order; the owned storage handle is drained (closed) on teardown. Kept as
+ * Shared creation/resume transaction: flush and announce the prepared session
+ * before setup appends events, then publish the agent. The owned session data
+ * is closed on teardown. Kept as
  * a module-level function (not a private method) because Cordis exposes the
  * provider through a tracing proxy, which breaks hard-private (`#`) receivers.
  */
@@ -584,8 +600,9 @@ async function setupAndPublish(
   client: PiSessionClient,
   source: "startup" | "resume",
   opts: { enterSession: boolean; preparation?: SessionPreparation },
-  stored: StoredSession,
+  data: SessionData,
   runtimeInfo: PiAgentRuntimeInfo,
+  signal: AbortSignal,
 ): Promise<AgentHandle> {
   let detachSession: (() => void) | undefined;
   let detachAgent: (() => void) | undefined;
@@ -594,7 +611,15 @@ async function setupAndPublish(
   // expires — defined only after publication.
   let idleExit: (() => void) | undefined;
   try {
-    // Build the agent shim over the session and the live client.
+    signal.throwIfAborted();
+    await raceCancellation(data.flush(), signal);
+    signal.throwIfAborted();
+    if (opts.enterSession) {
+      detachSession = loopCtx.sessions.enter(session);
+      loopCtx.sessions.announce(session);
+    }
+    signal.throwIfAborted();
+    // Build the agent shim only after the Session accepts live writes.
     agent = new PiAgent(loopCtx, id, agentOptions, session, client, () => idleExit?.(), runtimeInfo);
 
     // Pin THIS session to the pi route. The global default-model setting is
@@ -623,24 +648,15 @@ async function setupAndPublish(
     // #emitSystemMessage: a freshly created session announces completely
     // blank, so the backend takes zero part in the UI's new-session draft.
 
-    // Composition-only setup on the unpublished agent scope.
-    const commit = await setup?.(agent.ctx, agent);
-
-    // Publish: flush the unstored suffix (seed + setup-window events) through
-    // the owned handle, then enter both session and agent, announce in order,
-    // and signal session-start. The commit runs immediately before
-    // publication.
+    const commit = await raceCancellation(setup?.(agent.ctx, agent), signal);
+    signal.throwIfAborted();
     commit?.commit();
-    await appendUnstoredSuffix(stored, session);
-
-    if (opts.enterSession) {
-      detachSession = agent.ctx.sessions.enter(session);
-      agent.ctx.sessions.announce(session);
-    }
+    signal.throwIfAborted();
     detachAgent = loopCtx.agents.enter(agent);
     // 0.1.6: announce(agent, source) is required, async, and emits agent/created
     // itself — the manual agent/session-start emission is gone upstream.
-    await loopCtx.agents.announce(agent, source);
+    await raceCancellation(loopCtx.agents.announce(agent, source, signal), signal);
+    signal.throwIfAborted();
 
     let disposed = false;
     let unfollowOwner: (() => void) | undefined;
@@ -653,7 +669,7 @@ async function setupAndPublish(
       detachAgent?.();
       detachSession?.();
       // Drain queued appends; a durability failure surfaces to the caller.
-      await stored.handle.close();
+      await data.close();
     };
     idleExit = () => {
       void dispose().catch((error) => {
@@ -676,8 +692,9 @@ async function setupAndPublish(
     trace(`setupAndPublish ${id} FAILED: ${String(error)}`);
     detachAgent?.();
     detachSession?.();
-    void agent?.dispose().catch(() => { });
+    await agent?.dispose().catch(() => { });
     client.close();
+    await data.close().catch(() => { });
     throw error;
   } finally {
     // Release the preparation's per-id reservation on every path.

@@ -12,15 +12,16 @@
 // deleted in the 2026-09-26 sweep; nothing here misses it.)
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { spawnWorld } from '../dist/index.js'
+import { pathToFileURL } from 'node:url'
+import { spawnWorld } from '../dist/spawn-world.js'
 import { boot } from '@deepseek-ai/dsh-app-boot'
 import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 
 // Repo-line contract: the anchor is the checkout build (consumers derive it ambiently).
 process.env.SUPERD_DSH_ANCHOR ??= new URL('../../../upstream/deepseek-harness/apps/cli/package.json', import.meta.url).pathname
-const { resolveInstallAnchor } = await import('../dist/index.js')
+const { resolveInstallAnchor } = await import('../dist/world-provision.js')
 const ANCHOR = resolveInstallAnchor()
 const REPO = join(new URL('../../..', import.meta.url).pathname) // super-dsh/superd-hub/test → repo root
 // Isolated home (never the live 4999 line's .tests/superd — this test used to
@@ -90,6 +91,52 @@ test('spawnWorld: farm-less profile publishes the host table with no ENOENT nois
   await ctxW.fiber.dispose()
   const noise = chunks.filter((c) => c.includes('host table publishing failed'))
   assert.deepEqual(noise, [], `unexpected publish-failure noise:\n${noise.join('\n')}`)
+})
+
+test('spawnWorld: configured typert contributors resolve from the world config tree', async (t) => {
+  const ctxW = await spawnWorld({
+    appName: 'superd-typert-contributor-world',
+    profileName: PROFILE,
+    installAnchor: ANCHOR,
+    home: HOME,
+    host,
+    extraPatches: [{ id: 'typert-loader', config: { packages: ['@deepseek-ai/dsh-file-reference'] } }],
+  })
+  t.after(() => ctxW.fiber.dispose())
+  const profile = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+  assert.equal(profile.peerDependencies['@deepseek-ai/dsh-file-reference'], '*')
+  const packages = host.get('pluginPackages')
+  assert.ok(packages.packageOf('@deepseek-ai/dsh-file-reference', pathToFileURL(`${profileDir}/`).href))
+  assert.ok(ctxW.get('typert').getPackage('@deepseek-ai/dsh-file-reference'))
+})
+
+test('spawnWorld: adaptive picker backends resolve from the world config tree', async (t) => {
+  const worldHome = mkdtempSync(join(REPO, '.tests', 'hub-picker-'))
+  t.after(() => rmSync(worldHome, { recursive: true, force: true }))
+  const worldProfile = join(worldHome, 'profiles', 'web')
+  mkdirSync(worldProfile, { recursive: true })
+  writeFileSync(join(worldProfile, 'package.json'), JSON.stringify({
+    name: 'picker-resolution-world', private: true,
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+  }))
+  const ctxW = await spawnWorld({
+    appName: 'superd-picker-resolution-world', profileName: 'web',
+    installAnchor: ANCHOR, home: worldHome, host,
+    extraPatches: [{ insert: [{ id: 'directory-picker', name: '@deepseek-ai/dsh-host-directory-picker-auto' }] }],
+  })
+  t.after(() => ctxW.fiber.dispose())
+  const peers = JSON.parse(readFileSync(join(worldProfile, 'package.json'), 'utf8')).peerDependencies
+  const packages = host.get('pluginPackages')
+  for (const kind of ['browse', 'native']) {
+    const name = `@deepseek-ai/dsh-host-directory-picker-${kind}`
+    assert.equal(peers[name], '*', `${name} is declared for dynamic config-tree resolution`)
+    assert.ok(packages.packageOf(name, pathToFileURL(`${worldProfile}/`).href), `${name} resolves from world config tree`)
+  }
+  const id = await ctxW.loader.create({ name: '@deepseek-ai/dsh-host-directory-picker-browse' })
+  const entry = ctxW.loader.resolve(id)
+  assert.ok(entry.fiber, 'the dynamic backend entry actually loads')
+  await entry.fiber.await()
+  assert.ok(ctxW.get('directoryPicker'), 'browse provides the directoryPicker service')
 })
 
 test('spawnWorld: dsh-base sibling root, full service face, no web surface', async (t) => {

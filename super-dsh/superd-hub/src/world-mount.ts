@@ -123,7 +123,8 @@ export const WORLD_WAVE2_DISABLED_ROWS: readonly string[] = [
   'ui-goal', 'ui-input-trigger', 'ui-layout', 'ui-message-feedback',
   'ui-model-selection', 'ui-open-in-app', 'ui-permission', 'ui-plan',
   'ui-plugin-manager', 'ui-reference', 'ui-renderer', 'ui-session',
-  'ui-settings', 'ui-settings-account', 'ui-settings-general',
+  // RC1's general row also supplies the Host acknowledgement Config.
+  'ui-settings', 'ui-settings-account',
   'ui-settings-models', 'ui-settings-plugin-inventory', 'ui-settings-plugins',
   'ui-settings-shell', 'ui-settings-web-search', 'ui-sidebar',
   'ui-sidebar-browser', 'ui-sidebar-documentpreview', 'ui-sidebar-files',

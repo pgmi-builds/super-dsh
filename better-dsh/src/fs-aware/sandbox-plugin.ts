@@ -17,9 +17,9 @@
  * stock `fs-sandbox` row (config passes through verbatim; fs-local's Config
  * is a plain interface, no static schema — same as the stock row).
  *
- * Session-layer schemes (`ctx://`, `agent://`, `skill://`) are deliberately NOT
+ * Session-layer schemes (`ctx://`, `skill://`) are deliberately NOT
  * resolved here: they need live-agent resolver semantics that a filesystem
- * consumer does not carry — ctx:///agent:// read session state, and skill://
+ * consumer does not carry — ctx:// reads session state, and skill://
  * must consult the host skill registry's layered catalog (the skill-loading
  * business logic of `dsh-skill-filesystem`: which roots load, scan depth,
  * scope merge), which resolves only against a calling agent. They answer with
@@ -48,7 +48,7 @@ function isSchemePath(path: string): boolean {
 
 /** Session-layer schemes are excluded from FS-layer resolution (design D2). */
 function isSessionLayerScheme(path: string): boolean {
-  return path.startsWith('ctx://') || path.startsWith('agent://') || path.startsWith('skill://')
+  return path.startsWith('ctx://') || path.startsWith('skill://')
 }
 
 function sessionLayerError(url: string): UrlSchemesError {

@@ -46,11 +46,4 @@
         approval: never
     defaultPreset: danger-full-access
 
-# Directory picker: pin both faces of `browse`, unmount the auto row (§4.1).
-- insert:
-    - id: directory-picker-browse
-      name: '@deepseek-ai/dsh-host-directory-picker-browse'
-    - id: directory-picker-browse-surface
-      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
-- id: directory-picker
-  disabled: true
+# Directory selection remains adaptive; the web-app supplies both factories.

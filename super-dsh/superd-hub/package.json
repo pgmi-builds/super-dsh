@@ -45,6 +45,7 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "0.84.2",
     "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/cordis-plugin-include": "^1.0.6",
     "@deepseek-ai/dsh-agent": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-api-gateway": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-home-paths": ">=0.2.0-0 <1.0.0-0",
@@ -62,6 +63,9 @@
       "optional": true
     },
     "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/cordis-plugin-include": {
       "optional": true
     },
     "@deepseek-ai/dsh-api-gateway": {
@@ -101,7 +105,6 @@
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^26.5.1",
-    "@types/react": "18.3.31",
     "tsdown": "^0.15.12",
     "typescript": "5.9.3"
   },

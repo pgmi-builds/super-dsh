@@ -298,7 +298,7 @@ export class RemoteDriver {
       if (src.kind === 'local' && dst.kind === 'local')
         return copyTree(request, { path: src.path, endpoint: localFileEndpoint() }, { path: dst.path, endpoint: localFileEndpoint() }, combined)
       // At least one CLI peer: native route (local↔peer is still one command).
-      if (request.verify !== undefined) throw new Error('copy: verify is a Hub/local staged lane option (independent SHA-256); native routes report exit-code-only verification — self-verify via oneshot digest commands when needed' )
+      if (request.verify === true) throw new Error('copy: verify:true is a Hub/local staged lane option (independent SHA-256); native routes report exit-code-only verification — self-verify via oneshot digest commands when needed' )
       const planOf = (end: typeof src | typeof dst) => end.kind === 'cli' ? end.plan : end.kind === 'local' ? ({ kind: 'local' } as const) : undefined
       const srcPlan = planOf(src), dstPlan = planOf(dst)
       if (srcPlan === undefined || dstPlan === undefined) throw new Error('copy: unreachable route resolution')

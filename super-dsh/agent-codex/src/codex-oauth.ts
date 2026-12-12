@@ -1,7 +1,7 @@
 /** Native OAuth discovery. Tokens stay in Codex's own home; no network/spawn. */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readNativeSelection } from './codex-native-config.js';
+import { readNativeSelection, usableCatalogModel } from './codex-native-config.js';
 import { readProviderStore, type CodexProviderEntry, type CodexProviderModel, type CodexProviderStore } from './codex-providers.js';
 export const OPENAI_OAUTH_ID = 'openai-oauth';
 export function hasOpenAiOAuth(codexHome: string): boolean {
@@ -18,36 +18,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
-function oneOf(value: unknown, choices: readonly string[]): boolean {
-  return typeof value === 'string' && choices.includes(value);
-}
-/**
- * The non-defaulted ModelInfo fields consumed by Codex, including its required
- * nested metadata. Keep unknown native fields untouched; never repair or
- * synthesize a catalog. Source: codex-rs/protocol/src/openai_models.rs (0.154 / 0.160).
- */
-function usableModel(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value) || !nonEmpty(value['slug']) || typeof value['display_name'] !== 'string') return false;
-  const reasoning = value['supported_reasoning_levels'];
-  const truncation = value['truncation_policy'];
-  const messages = value['model_messages'];
-  if (typeof value['base_instructions'] !== 'string' && !(isRecord(messages) && typeof messages['instructions_template'] === 'string')) return false;
-  return Array.isArray(reasoning) && reasoning.every(level => isRecord(level) && nonEmpty(level['effort']) && typeof level['description'] === 'string')
-    && oneOf(value['shell_type'], ['unified_exec', 'default', 'local', 'shell_command', 'disabled'])
-    && oneOf(value['visibility'], ['list', 'hide', 'none'])
-    && typeof value['supported_in_api'] === 'boolean'
-    && Number.isSafeInteger(value['priority']) && Number(value['priority']) >= -2147483648 && Number(value['priority']) <= 2147483647
-    && typeof value['support_verbosity'] === 'boolean'
-    && isRecord(truncation) && oneOf(truncation['mode'], ['tokens', 'bytes']) && Number.isSafeInteger(truncation['limit'])
-    && Array.isArray(value['experimental_supported_tools']) && value['experimental_supported_tools'].every(tool => typeof tool === 'string');
-}
 /** One bad entry invalidates the file: Codex deserializes the whole catalog. */
 function officialCatalogModels(codexHome: string): readonly Record<string, unknown>[] | undefined {
   try {
     const cache: unknown = JSON.parse(readFileSync(join(codexHome, 'models_cache.json'), 'utf8'));
     if (!isRecord(cache)) return undefined;
     const models = cache['models'];
-    if (Array.isArray(models) && models.length > 0 && models.every(usableModel)) return models;
+    if (Array.isArray(models) && models.length > 0 && models.every(usableCatalogModel)) return models;
   } catch { /* Missing/stale cache must not become a forced catalog override. */ }
   return undefined;
 }

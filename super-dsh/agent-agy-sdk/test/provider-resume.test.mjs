@@ -21,6 +21,9 @@ function providerContext(home, { persistence = true, events = [] } = {}) {
   const ctx = new Context();
   ctx.provide("dshHomePath", home);
   ctx.provide("agents", { setFactory() { } });
+  ctx.provide("sessionData", {
+    open: async (id) => ({ header: { id }, readEvents: async () => events, close: async () => {} }),
+  });
   if (persistence) {
     ctx.provide("sessionPersistence", {
       // 'read' serves the orphan probe; 'write' must never be reached in these
@@ -46,6 +49,16 @@ const CONVERSATION_EVENTS = [
   { type: "turn/start", seq: 2, time: 2, data: { turn: 1 } },
   { type: "user/message", seq: 3, time: 3, data: { source: { kind: "user" } } },
 ];
+
+test("handed-over orphan data fails closed and is closed", async () => {
+  const home = mkdtempSync(join(tmpdir(), "superd-agy-sdk-handover-"));
+  const ctx = providerContext(home);
+  const provider = new AgyProvider(ctx);
+  let closed = 0;
+  const data = { header: { id: "session-orphan" }, readEvents: async () => CONVERSATION_EVENTS, snapshotEvents: () => CONVERSATION_EVENTS, close: async () => { closed++; } };
+  await assert.rejects(() => provider.createFromData(ctx, data, { mode: "restore" }), (error) => error.code === "CONVERSATION_NOT_FOUND");
+  assert.equal(closed, 1);
+});
 
 test("blank resume: no record at all → tolerated as fresh (mapping gate must not throw)", async () => {
   const home = mkdtempSync(join(tmpdir(), "superd-agy-provider-"));

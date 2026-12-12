@@ -63,14 +63,6 @@ export const SCHEME_CATALOGUE: readonly SchemeDoc[] = [
     write: 'read-only',
   },
   {
-    names: ['agent'],
-    display: 'agent://',
-    paths: 'agent://[<id>[/transcript]]',
-    purpose: 'agent roster / a LIVE agent transcript',
-    example: 'agent://<id>/transcript:1-40',
-    write: 'read-only',
-  },
-  {
     names: ['dsh'],
     display: 'dsh://',
     paths: 'dsh://docs[/<doc>] · dsh://config',

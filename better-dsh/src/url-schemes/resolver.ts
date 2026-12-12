@@ -1,7 +1,7 @@
 /**
  * `UrlResolver`: the scheme→handler registry + dispatch for `dsh-url-schemes`.
  *
- * One registry owns the six scheme handlers (`skill://`, `agent://`,
+ * One registry owns the five scheme handlers (`skill://`,
  * `dsh://`, `ctx://`, `dvc://`, `http(s)://`) and resolves a URL end-to-end:
  * `parseUrl` → dispatch to the registered handler → `applySelector`.
  * Handlers return the FULL text of the resource; the selector is applied
@@ -13,7 +13,7 @@ import { applySelector, parseUrl, UrlSchemesError } from './selector.ts'
 /**
  * Minimal environment handed to every scheme handler. Intentionally empty in
  * the foundation wave — each handler adds the provider fields it needs as it
- * lands: `ctx.skills` (skill://), subagent/session state (agent://), resolved
+ * lands: `ctx.skills` (skill://), resolved
  * settings (dsh://), the kernel query/set channel (ctx://), and so on.
  */
 export interface ResolverEnv {

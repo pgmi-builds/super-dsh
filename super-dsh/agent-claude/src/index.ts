@@ -5,11 +5,8 @@
  * Replaces the built-in agent loop with an `AgentFactory` that drives one
  * `ClaudeSdkClient` (a per-session Claude Agent SDK bridge) and bridges the
  * projected wire stream into the Dash Agent/Session contracts. Mirrors
- * `@deepseek-ai/dsh-agent-loop`'s creation transaction (prepare → owned
- * storage handle → setup → publish) so the session + agent publish as one
- * ordered lifecycle AND the DSH session log is written through the upstream
- * `sessionPersistence` service — list/read/replay/workspace grouping are then
- * ordinary DSH services over that log.
+ * `@deepseek-ai/dsh-agent-loop`'s SessionData lifecycle so the owned data is
+ * flushed before publication and closed on failure or agent teardown.
  *
  * Session identity (route A, "mapping only"): the Claude session id is derived
  * deterministically from the DSH id's UUID tail (`claudeSessionIdFromDsh`), so
@@ -28,18 +25,18 @@ import type {
   AgentHandle,
   AgentOptions,
   AgentSetup,
+  CreateAgentFromDataOptions,
   CreateAgentOptions,
   ResumeAgentOptions,
 } from "@deepseek-ai/dsh-agent";
 import type { LlmRuntime } from "@deepseek-ai/dsh-llm";
 import {
-  SessionLogOffset,
-  SessionPreparation,
-  interruptedTurnClosers,
   type Session,
   type SessionId,
 } from "@deepseek-ai/dsh-session";
-import type { SessionHandle, SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import { SessionPreparation } from "@deepseek-ai/dsh-session-store";
+import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import type { SessionData } from "@deepseek-ai/dsh-session-data";
 import { ClaudeSdkClient, probeClaudeModels } from "./claude-client.js";
 // Type-only: pulls the `ctx.sessionProjections` Context augmentation into this unit.
 import type { } from "@deepseek-ai/dsh-session-projection";
@@ -107,6 +104,29 @@ const trace = (...parts: unknown[]): void => {
  */
 const SYNC_INTERVAL_MS = 600_000;
 
+async function acquireForOwner(ownerCtx: Context, signal: AbortSignal | undefined, acquire: (signal: AbortSignal) => Promise<SessionData>): Promise<SessionData> {
+  ownerCtx.fiber.assertActive();
+  const owner = new AbortController();
+  const unfollow = ownerCtx.effect(() => () => owner.abort(new Error("Claude session owner disposed during data acquisition")), "claudeProvider.dataAcquisition");
+  const combined = signal === undefined ? owner.signal : AbortSignal.any([owner.signal, signal]);
+  let abandoned = false;
+  try {
+    combined.throwIfAborted();
+    const acquisition = acquire(combined).then(async (data) => {
+      if (abandoned) await data.close().catch(() => {});
+      return data;
+    });
+    return await new Promise<SessionData>((resolve, reject) => {
+      const abort = () => { abandoned = true; reject(combined.reason); };
+      combined.addEventListener("abort", abort, { once: true });
+      if (combined.aborted) abort();
+      acquisition.then(resolve, reject).finally(() => combined.removeEventListener("abort", abort));
+    });
+  } finally {
+    await unfollow();
+  }
+}
+
 /**
  * Resume identity guard (exported for unit testing): fail closed when no Claude
  * session is recorded for the DSH session id. Route B (a mapping file) is V1+
@@ -165,14 +185,8 @@ export function makeClaudeCanUseTool(deps: {
 }
 
 
-/** An owned write handle plus the count of events already stored through it. */
-interface StoredSession {
-  readonly handle: SessionHandle;
-  storedCount: number;
-}
-
 export class ClaudeProvider extends Service implements AgentFactory {
-  static inject: string[] = ["agents", "sessions", "llm", "agentDefaultModel", "settings"];
+  static inject: string[] = ["agents", "sessions", "sessionData", "llm", "agentDefaultModel", "settings"];
 
   /** Plain holder — prevents Cordis re-tracing the factory's ctx through a caller shadow. */
   private readonly runtime: { ctx: Context };
@@ -185,9 +199,17 @@ export class ClaudeProvider extends Service implements AgentFactory {
   /** The live `ctx.llm` registration for the claude routes, when one exists.
    *  Its `replace()` is how the route SET follows the store (codex twin). */
   private routes: { replace(providers: string[]): void } | undefined;
+  private readonly factoryAbort = new AbortController();
+  private readonly ownedHandles = new Set<AgentHandle>();
+  private readonly operations = new Set<Promise<AgentHandle>>();
   constructor(ctx: Context) {
     super(ctx, "claudeProvider");
     this.runtime = { ctx };
+    ctx.effect(() => async () => {
+      this.factoryAbort.abort(new Error("Claude provider unloaded"));
+      await Promise.allSettled([...this.operations]);
+      await Promise.all([...this.ownedHandles].map((handle) => handle.dispose()));
+    }, "claudeProvider.ownedAgents");
     this.home = this.#resolveHome();
     // Native-home ruling (2026-09-17): no CLAUDE_CONFIG_DIR injection — the CLI
     // keeps its native home; this.home only anchors the DSH-side session map.
@@ -312,22 +334,59 @@ export class ClaudeProvider extends Service implements AgentFactory {
     return persistence;
   }
 
-  private async createStoredSession(
-    persistence: SessionPersistence,
-    session: Session,
-    signal?: AbortSignal,
-  ): Promise<StoredSession> {
-    const handle = await persistence.create(session.header, {
-      inheritedEventCount: session.inheritedEventCount,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    return { handle, storedCount: 0 };
+  private trackOperation(operation: Promise<AgentHandle>): Promise<AgentHandle> {
+    this.operations.add(operation);
+    void operation.finally(() => this.operations.delete(operation)).catch(() => {});
+    return operation;
   }
 
-  async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+  createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    return this.trackOperation(this.createAgentOwned(ownerCtx, options));
+  }
+
+  private async createAgentOwned(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    if (options.meta?.parentSession !== undefined) throw new Error(`cannot fork session "${options.meta.parentSession}": fork is not wired in V1`);
+    if (claudeSessionIdFromDsh(String(options.sessionId)) === undefined) throw new Error(`cannot create session "${options.sessionId}": the Dash session id carries no UUID and route B is not wired in V1`);
+    this.requirePersistence("create");
+    const factorySignal = options.signal === undefined ? this.factoryAbort.signal : AbortSignal.any([this.factoryAbort.signal, options.signal]);
+    const data = await acquireForOwner(ownerCtx, factorySignal, (signal) => this.runtime.ctx.sessionData.create(options.sessionId, options.meta, { ...options, signal }));
+    return this.createFromData(ownerCtx, data, { mode: "create", agentOptions: options.agentOptions, setup: options.setup, signal: options.signal });
+  }
+
+  createFromData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    return this.trackOperation(this.createFromDataOwned(ownerCtx, data, options));
+  }
+
+  private async createFromDataOwned(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    let transferred = false;
+    try {
+      const signal = options.signal === undefined ? this.factoryAbort.signal : AbortSignal.any([this.factoryAbort.signal, options.signal]);
+      if (options.mode === "restore" && signal.aborted) {
+        const preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(data, { mode: "restore" }));
+        preparation[Symbol.dispose]();
+      }
+      signal.throwIfAborted();
+      ownerCtx.fiber.assertActive();
+      const scoped = { ...options, signal };
+      const handle = options.mode === "create" ? await this.createWithData(ownerCtx, data, scoped) : await this.resumeWithData(ownerCtx, data, scoped);
+      transferred = true;
+      if (signal.aborted) { await handle.dispose(); signal.throwIfAborted(); }
+      const owned: AgentHandle = {
+        agent: handle.agent,
+        dispose: async () => { try { await handle.dispose(); } finally { this.ownedHandles.delete(owned); } },
+      };
+      this.ownedHandles.add(owned);
+      return owned;
+    } catch (error) {
+      if (!transferred) await data.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  private async createWithData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
     const loopCtx = this.runtime.ctx;
-    const id = options.sessionId;
-    const meta = options.meta ?? {};
+    const id = data.header.id;
+    const meta = data.header;
     const cwd = meta.cwd;
 
     // Fork is rejected in V1 (the SDK has `forkSession`, but it is not wired).
@@ -341,8 +400,6 @@ export class ClaudeProvider extends Service implements AgentFactory {
       trace(`create ${id}: DSH id carries no UUID and no mapping exists — route B is not wired in V1`);
       throw new Error(`cannot create session "${id}": the Dash session id carries no UUID and route B is not wired in V1`);
     }
-
-    const persistence = this.requirePersistence("create");
 
     // Single-source permission resolution: one preset → one Claude mode, which
     // is persisted in the session record AND handed to the agent (so the
@@ -373,16 +430,10 @@ export class ClaudeProvider extends Service implements AgentFactory {
       ...overrides,
     });
     const client = clientFactory({ claudeSessionId });
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-      ...(meta === undefined ? {} : { meta }),
-      ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
-    }));
-
-    let stored: StoredSession | undefined;
+    let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      stored = await this.createStoredSession(persistence, preparation.session, options.signal);
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "create" }));
       // Identity + permission record BEFORE publication: resume resolves it.
       upsertSession(this.home, String(id), {
         claudeSessionId,
@@ -402,7 +453,7 @@ export class ClaudeProvider extends Service implements AgentFactory {
         client,
         "startup",
         { enterSession: true, preparation },
-        stored,
+        data,
         {
           preset,
           claudeMode,
@@ -424,20 +475,39 @@ export class ClaudeProvider extends Service implements AgentFactory {
         },
         agentRef,
         clientFactory,
+        options.signal,
       );
     } catch (error) {
       trace(`create ${id} THREW: ${String(error)}`);
       client.close();
-      if (!handedOff) await stored?.handle.close().catch(() => { });
       throw error;
     } finally {
-      if (!handedOff) preparation[Symbol.dispose]();
+      if (!handedOff) preparation?.[Symbol.dispose]();
     }
   }
 
-  async resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+  resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+    return this.trackOperation(this.resumeOwned(ownerCtx, options));
+  }
+
+  private async resumeOwned(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+    this.requirePersistence("resume");
+    const record = sessionRecord(this.home, String(options.resumeSessionId));
+    resumeGuard({ dshSessionId: String(options.resumeSessionId), claudeSessionId: record?.claudeSessionId });
+    if (record?.resumable === false) {
+      const error = new Error(`cannot resume session "${options.resumeSessionId}": its Claude conversation never materialized — start a new session`) as Error & { code?: string };
+      error.code = "CONVERSATION_NOT_FOUND";
+      throw error;
+    }
+    if (validatedCwd(record?.cwd) === undefined) throw new Error(`cannot resume session "${options.resumeSessionId}": its recorded working directory no longer exists`);
+    const factorySignal = options.signal === undefined ? this.factoryAbort.signal : AbortSignal.any([this.factoryAbort.signal, options.signal]);
+    const data = await acquireForOwner(ownerCtx, factorySignal, (signal) => this.runtime.ctx.sessionData.open(options.resumeSessionId, { mode: "write", signal }));
+    return this.createFromData(ownerCtx, data, { mode: "restore", agentOptions: options.agentOptions, setup: options.setup, signal: options.signal });
+  }
+
+  private async resumeWithData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
     const loopCtx = this.runtime.ctx;
-    const id = options.resumeSessionId;
+    const id = data.header.id;
 
     // Identity (2026-09-16 "mapping only"): the DSH session id resolves
     // through the adapter-owned record. A missing record (or a missing/empty
@@ -467,8 +537,6 @@ export class ClaudeProvider extends Service implements AgentFactory {
     if (spawnCwd === undefined) {
       throw new Error(`cannot resume session "${id}": its recorded working directory no longer exists`);
     }
-
-    const persistence = this.requirePersistence("resume");
 
     // Permission re-mount (RC-5): the LOG FOLD is the preset authority —
     // resolved from the cold events once they are read below. The map's
@@ -505,32 +573,19 @@ export class ClaudeProvider extends Service implements AgentFactory {
     const client = clientFactory({ resumeSessionId: claudeSessionId });
     void client.setPermissionMode(claudeMode).catch(() => { });
 
-    let handle: SessionHandle | undefined;
-    let stored: StoredSession | undefined;
     let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      // Taking write ownership FIRST excludes a concurrent resume of the same id.
-      handle = await persistence.open(id, "write", options.signal === undefined ? {} : { signal: options.signal });
-      const cold = await handle.read(0, undefined, options.signal === undefined ? {} : { signal: options.signal });
-      const closers = interruptedTurnClosers(cold.events);
-      if (closers.length > 0) await handle.append(closers);
-      preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-        seed: [...cold.events, ...closers],
-        meta: structuredClone(handle.header),
-        inheritedEventCount: handle.inheritedEventCount,
-        eventState: cold.eventState,
-      }));
-      stored = { handle, storedCount: cold.events.length + closers.length };
-      trace(`resume id=${id} seeded ${cold.events.length} events (+${closers.length} closers)`);
-      handle = undefined; // ownership passes to setupAndPublish
+      const cold = await data.readEvents();
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "restore" }));
+      if (!options.signal?.aborted) await data.flush();
       handedOff = true;
       // RC-5: the log fold decides the preset at resume — the map's stale
       // `preset` must never overwrite a blank-window choice already folded
       // into the log. The mode cache stays authoritative for the wire unless
       // it was unusable, in which case the folded preset derives the mode and
       // it is re-applied now that the fold is read.
-      const foldedPreset = presetFromEvents(cold.events) ?? defaultPermissionPreset(loopCtx);
+      const foldedPreset = presetFromEvents(cold) ?? defaultPermissionPreset(loopCtx);
       if (!isClaudeMode(record.claudeMode)) {
         claudeMode = claudePermissionMode(foldedPreset);
         void client.setPermissionMode(claudeMode).catch(() => { });
@@ -547,7 +602,7 @@ export class ClaudeProvider extends Service implements AgentFactory {
         client,
         "resume",
         { enterSession: true, preparation },
-        stored,
+        data,
         {
           // RC-5: the log fold decides the preset at resume — the map's stale
           // `preset` must never overwrite a blank-window choice already folded
@@ -573,11 +628,11 @@ export class ClaudeProvider extends Service implements AgentFactory {
         },
         agentRef,
         clientFactory,
+        options.signal,
       );
     } catch (error) {
       trace(`resume ${id} THREW: ${String(error)} | stack=${error instanceof Error ? error.stack?.slice(0, 400) : "n/a"}`);
       client.close();
-      if (!handedOff) await handle?.close().catch(() => { });
       throw error;
     } finally {
       if (!handedOff) preparation?.[Symbol.dispose]();
@@ -730,18 +785,6 @@ export class ClaudeProvider extends Service implements AgentFactory {
 }
 
 /**
- * Durable flush of the session's pre-publication suffix. Constructor seed
- * markers and setup-window events never re-emit through `session/event`, so
- * publication must push them through the handle before live events start
- * routing into it.
- */
-async function appendUnstoredSuffix(stored: StoredSession, session: Session): Promise<void> {
-  const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
-  if (suffix.length > 0) await stored.handle.append(suffix);
-  stored.storedCount += suffix.length;
-}
-
-/**
  * Shared creation/resume transaction: build the agent over the prepared
  * session, run unpublished setup, flush the unstored suffix, and publish both
  * in order; the owned storage handle is drained (closed) on teardown. Kept as
@@ -758,16 +801,21 @@ async function setupAndPublish(
   client: ClaudeSdkClient,
   source: "startup" | "resume",
   opts: { enterSession: boolean; preparation?: SessionPreparation },
-  stored: StoredSession,
+  data: SessionData,
   runtimeInfo: ClaudeAgentRuntimeInfo,
   agentRef: { current: ClaudeAgent | undefined },
   clientFactory: ClaudeClientFactory,
+  signal?: AbortSignal,
 ): Promise<AgentHandle> {
   let detachSession: (() => void) | undefined;
   let detachAgent: (() => void) | undefined;
   let agent: ClaudeAgent | undefined;
   let idleExit: (() => void) | undefined;
+  const abort = new AbortController();
+  const unfollowSetup = ownerCtx.effect(() => () => abort.abort(new Error(`Claude session owner disposed during setup`)), `claudeProvider.setup(${id})`);
+  const combined = signal === undefined ? abort.signal : AbortSignal.any([abort.signal, signal]);
   try {
+    combined.throwIfAborted();
     // Session-start projection reset lives in the agent constructor; this
     // module-level reset is belt-and-suspenders for a re-entry before the
     // agent exists (e.g. a throwing setup that re-publishes).
@@ -792,34 +840,35 @@ async function setupAndPublish(
       trace(`session route seeding failed: ${String(error)}`);
     }
 
-    // Composition-only setup on the unpublished agent scope.
-    const commit = await setup?.(agent.ctx, agent);
-
-    // Publish: flush the unstored suffix, enter + announce in order.
-    commit?.commit();
-    await appendUnstoredSuffix(stored, session);
-
+    await data.flush();
+    combined.throwIfAborted();
     if (opts.enterSession) {
       detachSession = agent.ctx.sessions.enter(session);
       agent.ctx.sessions.announce(session);
     }
+    const pendingSetup = Promise.resolve(setup?.(agent.ctx, agent));
+    const commit = await new Promise<Awaited<typeof pendingSetup>>((resolve, reject) => {
+      const cancel = () => reject(combined.reason);
+      combined.addEventListener("abort", cancel, { once: true });
+      if (combined.aborted) cancel();
+      pendingSetup.then(resolve, reject).finally(() => combined.removeEventListener("abort", cancel));
+    });
+    combined.throwIfAborted();
+    commit?.commit();
     detachAgent = loopCtx.agents.enter(agent);
     // 0.1.6: announce(agent, source) is required, async, and emits agent/created
     // itself — the manual agent/session-start emission is gone upstream.
-    await loopCtx.agents.announce(agent, source);
+    await loopCtx.agents.announce(agent, source, combined);
+    combined.throwIfAborted();
 
-    let disposed = false;
+    let disposing: Promise<void> | undefined;
     let unfollowOwner: (() => void) | undefined;
-    const dispose = async (): Promise<void> => {
-      if (disposed) return;
-      disposed = true;
+    const dispose = (): Promise<void> => disposing ??= Promise.resolve().then(async () => {
       trace(`dispose() called for agent ${id} (source=${source})`);
       unfollowOwner?.();
-      await agent?.dispose();
-      detachAgent?.();
-      detachSession?.();
-      await stored.handle.close();
-    };
+      try { await agent?.dispose(); }
+      finally { try { await data.close(); } finally { detachAgent?.(); detachSession?.(); } }
+    });
     idleExit = () => {
       void dispose().catch((error) => {
         loopCtx.logger.warn(`claude-provider: teardown of ${id} failed: ${String(error)}`);
@@ -837,10 +886,11 @@ async function setupAndPublish(
     trace(`setupAndPublish ${id} FAILED: ${String(error)}`);
     detachAgent?.();
     detachSession?.();
-    void agent?.dispose().catch(() => { });
+    await agent?.dispose().catch(() => { });
     client.close();
     throw error;
   } finally {
+    await unfollowSetup();
     opts.preparation?.[Symbol.dispose]();
   }
 }

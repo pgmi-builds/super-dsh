@@ -72,8 +72,8 @@ describe('fs-aware sandbox module', () => {
   it('gate on: session-layer schemes answer with the structured boundary error', async () => {
     const { fs } = makeFs({ urlSchemes: true })
     expect(await errorCode(fs.resolve('ctx://session'))).toBe('CTX_SESSION_LAYER')
-    expect(await errorCode(fs.readText({ targetKey: 'agent://x' }))).toBe('CTX_SESSION_LAYER')
-    expect(await errorCode(fs.resolve('agent://'))).toBe('CTX_SESSION_LAYER')
+    expect(await errorCode(fs.readText({ targetKey: 'agent://x' }))).toBe('URL_UNREGISTERED_SCHEME')
+    expect(await errorCode(fs.resolve('agent://'))).toBe('URL_UNREGISTERED_SCHEME')
   })
 
   it('gate on: virtual targets reject writes with FS_VIRTUAL_READONLY', async () => {
@@ -111,7 +111,7 @@ describe('fs-aware sandbox module', () => {
 
     // session-layer boundary intact for the original family
     expect(await errorCode(fs.resolve('ctx://session'))).toBe('CTX_SESSION_LAYER')
-    expect(await errorCode(fs.resolve('agent://x'))).toBe('CTX_SESSION_LAYER')
+    expect(await errorCode(fs.resolve('agent://x'))).toBe('URL_UNREGISTERED_SCHEME')
   })
   async function errorCode(p: Promise<unknown>): Promise<string> {
     try { await p; return '(no throw)' } catch (e) { return e instanceof UrlSchemesError ? e.code : `(other) ${String(e)}` }

@@ -33,7 +33,10 @@ import { officialCatalogForLaunch } from "./codex-oauth.js";
  */
 
 import type { CodexProviderEntry } from "./codex-providers.js";
-import { tomlString, writeProviderCatalog } from "./codex-native-config.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createCodexRuntimeDeps, ensureCodexRuntime } from "./codex-runtime-fetch.js";
+import { tomlString, usableCatalogModel, writeProviderCatalog } from "./codex-native-config.js";
 
 /** The environment variable prefix for a key this adapter injects itself. */
 const SYNTHETIC_KEY_PREFIX = "SUPERD_CODEX_KEY_";
@@ -50,6 +53,8 @@ export interface CodexLaunch {
   readonly runtimeProvider?: string;
   /** Additions to the child's environment (never replacements for `process.env`). */
   readonly env: Readonly<Record<string, string>>;
+  /** Runtime resolved for the bundled catalog, also used for the app-server. */
+  readonly command?: string;
 }
 
 /** The launch for "no provider injection at all" (the native config applies). */
@@ -72,6 +77,7 @@ export function providerLaunch(
   worldHome: string,
   codexHome: string,
   provider: CodexProviderEntry,
+  bundledTemplate?: Record<string, unknown>,
 ): CodexLaunch {
   if (provider.kind === "openai-oauth") {
     const catalog = officialCatalogForLaunch(codexHome);
@@ -106,8 +112,45 @@ export function providerLaunch(
   // provider still lands on the right one.
   argv.push("-c", `model_provider=${tomlString(provider.id)}`);
 
-  const catalog = writeProviderCatalog(worldHome, codexHome, provider);
+  const catalog = writeProviderCatalog(worldHome, codexHome, provider, bundledTemplate);
   if (catalog !== undefined) argv.push("-c", `model_catalog_json=${tomlString(catalog)}`);
 
   return { argv, env };
+}
+
+type BundledFetcher = (signal?: AbortSignal) => Promise<{ command: string; catalog: unknown }>;
+
+/** Prepare a provider at first prompt, using the selected binary's offline catalog when needed. */
+export async function prepareProviderLaunch(
+  worldHome: string,
+  codexHome: string,
+  provider: CodexProviderEntry,
+  signal?: AbortSignal,
+  fetchBundled?: BundledFetcher,
+): Promise<CodexLaunch> {
+  signal?.throwIfAborted();
+  const initial = providerLaunch(worldHome, codexHome, provider);
+  if (provider.kind === "openai-oauth" || provider.models.length === 0 || initial.argv.some(arg => arg.startsWith("model_catalog_json="))) return initial;
+  try {
+    const fetch = fetchBundled ?? (async (abort?: AbortSignal) => {
+      const env = { ...process.env, ...initial.env };
+      const runtime = await ensureCodexRuntime(worldHome, createCodexRuntimeDeps({ env }));
+      abort?.throwIfAborted();
+      const args = runtime.nodeScript ? [runtime.command, "debug", "models", "--bundled"] : ["debug", "models", "--bundled"];
+      const result = await promisify(execFile)(runtime.nodeScript ? process.execPath : runtime.command, args, {
+        env, timeout: 5000, maxBuffer: 8 * 1024 * 1024, ...(abort === undefined ? {} : { signal: abort }),
+      });
+      return { command: runtime.command, catalog: JSON.parse(result.stdout) as unknown };
+    });
+    const result = await fetch(signal);
+    signal?.throwIfAborted();
+    const catalog = result.catalog;
+    const models = catalog !== null && typeof catalog === "object" && "models" in catalog ? catalog.models : undefined;
+    const template = Array.isArray(models) ? models.find(usableCatalogModel) : undefined;
+    if (template === undefined) return initial;
+    return { ...providerLaunch(worldHome, codexHome, provider, template), command: result.command };
+  } catch {
+    signal?.throwIfAborted();
+    return initial;
+  }
 }

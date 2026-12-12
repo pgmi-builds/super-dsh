@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { onTestFinished } from 'vitest'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import { DashrRuntime } from '../src/index.ts'
 import type { Config } from '../src/index.ts'
 
@@ -37,8 +37,10 @@ import type { Scope } from '@deepseek-ai/dsh-scope'
 import AgentRegistry, { type Agent, type CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { ReplRuntime } from '../src/vendored/repl-runtime.ts'
 import type { CodeRunRequest, CodeRunResult } from '../src/vendored/repl-runtime.ts'
 import Presentation from '../src/index.ts'
@@ -137,6 +139,7 @@ export async function setupPresentation(
 export async function setupNativeHost(): Promise<Context> {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SessionStore)
   await ctx.plugin(LlmRuntime)
@@ -144,7 +147,7 @@ export async function setupNativeHost(): Promise<Context> {
   await ctx.plugin(ToolRuntime, {})
   await ctx.plugin(NativeToolExecutor)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   return ctx
 }
 

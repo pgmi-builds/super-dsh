@@ -39,7 +39,13 @@ import { officialCatalogForLaunch } from "./codex-oauth.js";
  */
 
 import type { CodexProviderEntry } from "./codex-providers.js";
-import { writeProviderCatalog } from "./codex-native-config.js";
+import { execFile } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { sdkRuntimeLayout } from "./sdk-runtime.js";
+import { usableCatalogModel, writeProviderCatalog } from "./codex-native-config.js";
 
 /** The environment variable prefix for a key this adapter injects itself. */
 const SYNTHETIC_KEY_PREFIX = "SUPERD_CODEX_KEY_";
@@ -52,6 +58,26 @@ export interface CodexSdkLaunch {
   readonly env: Readonly<Record<string, string>>;
   /** The provider this launch pins, or "" for "let the native config decide". */
   readonly providerId: string;
+  /** Deferred until the SDK runtime exists on the first real prompt. */
+  readonly prepare?: () => Promise<CodexSdkLaunch>;
+}
+
+/** Resolve the same platform package and executable used by SDK 0.154. */
+function sdkBinary(worldHome: string): string {
+  const targets: Record<string, [string, string]> = {
+    "linux-x64": ["linux-x64", "x86_64-unknown-linux-musl"],
+    "linux-arm64": ["linux-arm64", "aarch64-unknown-linux-musl"],
+    "darwin-x64": ["darwin-x64", "x86_64-apple-darwin"],
+    "darwin-arm64": ["darwin-arm64", "aarch64-apple-darwin"],
+    "win32-x64": ["win32-x64", "x86_64-pc-windows-msvc"],
+    "win32-arm64": ["win32-arm64", "aarch64-pc-windows-msvc"],
+  };
+  const target = targets[`${process.platform}-${process.arch}`];
+  if (target === undefined) throw new Error("codex-sdk: unsupported SDK platform");
+  const sdkRequire = createRequire(sdkRuntimeLayout(worldHome).entry);
+  const codexRequire = createRequire(sdkRequire.resolve("@openai/codex/package.json"));
+  const platform = codexRequire.resolve(`@openai/codex-${target[0]}/package.json`);
+  return join(dirname(platform), "vendor", target[1], "bin", process.platform === "win32" ? "codex.exe" : "codex");
 }
 
 /** The launch for "no provider injection at all" (the native config applies). */
@@ -114,5 +140,22 @@ export function providerSdkLaunch(
   // (`writeProviderCatalog` returns it under the absolute world home).
   if (catalog !== undefined) config["model_catalog_json"] = catalog;
 
-  return { config, env, providerId: provider.id };
+  const launch: CodexSdkLaunch = { config, env, providerId: provider.id };
+  if (catalog !== undefined || provider.models.length === 0) return launch;
+  return { ...launch, prepare: async () => {
+    // The SDK runtime has been fetched by the deferred client before this runs.
+    // Keep the offline catalog probe out of the user's Codex home.
+    const probeHome = join(worldHome, "sdk-catalog-probe");
+    mkdirSync(probeHome, { recursive: true });
+    const result = await promisify(execFile)(sdkBinary(worldHome), ["debug", "models", "--bundled"], {
+      env: { ...process.env, CODEX_HOME: probeHome }, timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+    });
+    const parsed: unknown = JSON.parse(result.stdout);
+    const models = parsed !== null && typeof parsed === "object" && "models" in parsed ? parsed.models : undefined;
+    const template = Array.isArray(models) ? models.find(usableCatalogModel) : undefined;
+    if (template === undefined) throw new Error("codex-sdk: SDK bundled catalog contains no usable model metadata");
+    const prepared = writeProviderCatalog(worldHome, codexHome, provider, template);
+    if (prepared === undefined) throw new Error("codex-sdk: unable to prepare provider model catalog");
+    return { ...launch, config: { ...config, model_catalog_json: prepared } };
+  } };
 }

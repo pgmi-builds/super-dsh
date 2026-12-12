@@ -1,7 +1,7 @@
 {
   "name": "better-dsh",
-  "version": "0.3.6-e",
-  "description": "Make your dsh ready for serious coding tasks. (Tools x Schemas)^REPL. `skill://`, `ctx://`, `agent://`, `dvc://`, `dsh://`, Python REPL, Context as Variables, cross compactions recallable, full context revive. `hash-edit`, `dvc://browser`, subagent as function, workflow as function.",
+  "version": "0.3.6",
+  "description": "Make your dsh ready for serious coding tasks. (Tools x Schemas)^REPL. `skill://`, `ctx://`, `dvc://`, `dsh://`, Python REPL, Context as Variables, cross compactions recallable, full context revive. `hash-edit`, `dvc://browser`.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -147,8 +147,8 @@
     "@deepseek-ai/dsh-tool-todo": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-tool-web": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-tool-workflow": ">=0.2.0-0 <1.0.0-0",
-    "@deepseek-ai/dsh-tool-executor-native": ">=0.2.0-0 <1.0.0-0",
-    "@deepseek-ai/dsh-tool-executor-ptc": ">=0.2.0-0 <1.0.0-0",
+    "@deepseek-ai/dsh-tool-registry-native": ">=0.2.0-0 <1.0.0-0",
+    "@deepseek-ai/dsh-tool-registry-ptc": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-tool-testkit": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-tools": ">=0.2.0-0 <1.0.0-0",
     "@deepseek-ai/dsh-typert-protocol": ">=0.2.0-0 <1.0.0-0",
@@ -287,10 +287,10 @@
     "@deepseek-ai/dsh-tools": {
       "optional": true
     },
-    "@deepseek-ai/dsh-tool-executor-ptc": {
+    "@deepseek-ai/dsh-tool-registry-ptc": {
       "optional": true
     },
-    "@deepseek-ai/dsh-tool-executor-native": {
+    "@deepseek-ai/dsh-tool-registry-native": {
       "optional": true
     },
     "@deepseek-ai/dsh-tool-testkit": {

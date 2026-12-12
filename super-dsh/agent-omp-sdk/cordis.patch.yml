@@ -69,23 +69,7 @@
 # This adapter feeds it (producer role); native components serve list/page/replay.
 # The plugin provides no persistence of its own — keep the stock row mounted.
 #
-# Directory picker: the stock `directory-picker-auto` is never a simple alias —
-# it RESOLVES the interaction once per boot and mounts BOTH faces through the
-# loader: the host backend package AND the matching CLIENT SURFACE package
-# (`dsh-client-ui-directory-picker-<kind>`). The client surface is what
-# occupies the workspace picker's directory-flow hole; with the hole empty the
-# client hides the "add workspace" entry entirely (WorkspacePicker:
-# `flowAvailable ? [ADD_WORKSPACE] : []`). NEVER just `disabled: true` this
-# row — that removed the button. Pin the in-app browser by mounting both faces
-# of `browse` ourselves (backend first: the surface's browser half drives the
-# capability the backend registers) and unmounting the auto row.
-- insert:
-    - id: directory-picker-browse
-      name: '@deepseek-ai/dsh-host-directory-picker-browse'
-    - id: directory-picker-browse-surface
-      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
-- id: directory-picker
-  disabled: true
+# Directory selection remains adaptive; the web-app supplies both factories.
 
 # OMP has no runtime approval control — the transport maps the preset onto omp's
 # launch-only `--approval-mode` flag, resolved AT SPAWN on both OMP lines from

@@ -3,7 +3,7 @@ import { isFlatBindableName } from '../src/py-sdk.ts'
 
 describe('isFlatBindableName — the one binding-name policy (the SDK renderers are gone; the wire catalog is the only catalog)', () => {
   it('accepts the flat seam: plain identifiers and __-infixed names alike', () => {
-    for (const name of ['echo', 'read', 'agent_message', 'llm_completion', 'web_search', 'mcp__server__tool']) {
+    for (const name of ['echo', 'read', 'send_message', 'llm_completion', 'web_search', 'mcp__server__tool']) {
       expect(isFlatBindableName(name)).toBe(true)
     }
   })

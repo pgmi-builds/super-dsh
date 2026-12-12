@@ -115,6 +115,26 @@ function slugOf(entry: Record<string, unknown>): string | undefined {
   return typeof slug === "string" && slug !== "" ? slug : undefined;
 }
 
+/** Check the non-defaulted native ModelInfo fields before forcing a catalog. */
+export function usableCatalogModel(value: unknown): value is Record<string, unknown> {
+  const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+  const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+  const oneOf = (v: unknown, choices: readonly string[]): boolean => typeof v === "string" && choices.includes(v);
+  if (!record(value) || !nonEmpty(value["slug"]) || typeof value["display_name"] !== "string") return false;
+  const reasoning = value["supported_reasoning_levels"];
+  const truncation = value["truncation_policy"];
+  const messages = value["model_messages"];
+  if (typeof value["base_instructions"] !== "string" && !(record(messages) && typeof messages["instructions_template"] === "string")) return false;
+  return Array.isArray(reasoning) && reasoning.every(level => record(level) && nonEmpty(level["effort"]) && typeof level["description"] === "string")
+    && oneOf(value["shell_type"], ["unified_exec", "default", "local", "shell_command", "disabled"])
+    && oneOf(value["visibility"], ["list", "hide", "none"])
+    && typeof value["supported_in_api"] === "boolean"
+    && Number.isSafeInteger(value["priority"]) && Number(value["priority"]) >= -2147483648 && Number(value["priority"]) <= 2147483647
+    && typeof value["support_verbosity"] === "boolean"
+    && record(truncation) && oneOf(truncation["mode"], ["tokens", "bytes"]) && Number.isSafeInteger(truncation["limit"])
+    && Array.isArray(value["experimental_supported_tools"]) && value["experimental_supported_tools"].every(tool => typeof tool === "string");
+}
+
 /**
  * Build the catalog this adapter points `model_catalog_json` at.
  *
@@ -159,7 +179,7 @@ export function mergeModelCatalog(
   for (const model of models) {
     if (seen.has(model.id)) continue;
     seen.add(model.id);
-    const base = bySlug.get(model.id) ?? fallback ?? {};
+    const base = { ...fallback, ...bySlug.get(model.id) };
     const entry: Record<string, unknown> = {
       ...base,
       slug: model.id,
@@ -400,9 +420,10 @@ export function catalogTemplate(codexHome: string, worldHome: string): Record<st
     readIfExists(providerCatalogPath(worldHome, "superd-model-catalog")),
     absorbedPath === undefined ? undefined : readIfExists(absorbedPath),
     readIfExists(join(codexHome, SUPERD_CATALOG_FILE)),
+    readIfExists(join(codexHome, "models_cache.json")),
   ];
   for (const text of sources) {
-    const first = catalogEntries(text)[0];
+    const first = catalogEntries(text).find(usableCatalogModel);
     if (first !== undefined) return first;
   }
   return undefined;
@@ -426,10 +447,14 @@ export function writeProviderCatalog(
   worldHome: string,
   codexHome: string,
   provider: CodexProviderEntry,
+  bundledTemplate?: Record<string, unknown>,
 ): string | undefined {
   if (provider.models.length === 0) return undefined;
   const path = providerCatalogPath(worldHome, provider.id);
-  const next = mergeModelCatalog(readIfExists(path), undefined, provider.models, catalogTemplate(codexHome, worldHome));
+  const existing = catalogEntries(readIfExists(path)).filter(usableCatalogModel);
+  const template = catalogTemplate(codexHome, worldHome) ?? existing[0] ?? (usableCatalogModel(bundledTemplate) ? bundledTemplate : undefined);
+  if (template === undefined) return undefined;
+  const next = mergeModelCatalog(JSON.stringify({ models: existing }), undefined, provider.models, template);
   if (readIfExists(path) !== next) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, next, { encoding: "utf8", mode: 0o644 });

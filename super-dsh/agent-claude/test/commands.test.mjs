@@ -255,7 +255,7 @@ test("cordis.patch.yml parses and carries the exact standalone row table", {
   const disabled = rows.filter((row) => row?.disabled === true).map((row) => row.id);
   // 0.1.7: agent-presets is retired — the host agent-preset-registry row is
   // kept MOUNTED with the default pinned to the Claude preset.
-  assert.deepEqual(disabled, ["agent-loop", "llm-deepseek", "llm-pi-ai", "directory-picker"]);
+  assert.deepEqual(disabled, ["agent-loop", "llm-deepseek", "llm-pi-ai"]);
   const registry = rows.find((row) => row.id === "agent-preset-registry");
   assert.deepEqual(registry?.config, { default: "claude" });
 
@@ -263,13 +263,10 @@ test("cordis.patch.yml parses and carries the exact standalone row table", {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.deepEqual(inserted, [
     { id: "claude-provider", name: pkg.name },
-    { id: "directory-picker-browse", name: "@deepseek-ai/dsh-host-directory-picker-browse" },
-    { id: "directory-picker-browse-surface", name: "@deepseek-ai/dsh-client-ui-directory-picker-browse" },
   ]);
 
-  // The auto row is unmounted by `disabled`, never replaced by an insert of the
-  // same id; its two faces are pinned as plain inserts above.
-  assert.equal(rows.some((row) => row.id === "directory-picker" && row.insert !== undefined), false);
+  // The upstream adaptive row and web-app factories remain untouched.
+  assert.equal(rows.some((row) => row.id === "directory-picker"), false);
 
   const permission = rows.find((row) => row.id === "permission");
   assert.deepEqual(Object.keys(permission.config.presets), ["read-only", "workspace-write", "danger-full-access"]);

@@ -12,11 +12,12 @@ describe('url-schema:general guidance section', () => {
     expect(section).toBeDefined()
     expect(section!.name).toBe(GENERAL_SECTION_NAME)
     expect(section!.text).toContain('# Internal URL Schemes')
-    for (const token of ['skill://', 'agent://', 'dsh://', 'ctx://', 'dvc://', 'http(s)://']) {
+    for (const token of ['skill://', 'dsh://', 'ctx://', 'dvc://', 'http(s)://']) {
       expect(section!.text).toContain(token)
     }
     expect(section!.text).toContain(':raw:N-M')
     expect(section!.text).toContain('ctx://session/<face>')
     expect(section!.text).toContain('dvc://<device>')
+    expect(section!.text).not.toContain('agent://')
   })
 })

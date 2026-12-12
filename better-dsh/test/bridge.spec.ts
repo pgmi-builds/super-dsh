@@ -492,7 +492,7 @@ describe('the eval dispatch bridge (result shaping)', () => {
     })
     // eval stays invisible to the neighbor agent's binding coverage (its
     // dispatch table has no transport at all).
-    expect(ctx.tools.schemas(other.agent).map(tool => tool.name)).toEqual(['echo'])
+    expect(ctx.tools.getAll(other.agent).map(tool => tool.name)).toEqual(['echo'])
   })
 
   it('threads the calling agent\'s session id into runtime.run as the principal (M3-A kernel keying)', async () => {
@@ -512,7 +512,7 @@ describe('the eval dispatch bridge (result shaping)', () => {
     // directly, the way a composite consumer would.
     const { ctx } = await setupPresentation(fakeRuntime)
     const runtime = ctx.get('replRuntime') as FakeCellRuntime
-    const tool = createRunCellTool(ctx.tools, new ToolExecutionPipeline(ctx), {
+    const tool = createRunCellTool(ctx.tools, new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) }), {
       requireRuntime: () => runtime,
       maxParallel: 2,
       shapeDispatchLog: async dispatch => dispatch.content,
@@ -547,7 +547,7 @@ describe('REPL sub-dispatch resilience (O-3 daemon-crash fix; 0.2.2 pipeline car
   function minimalView(ctx: Context): ToolRuntime {
     return {
       register: (definition: Parameters<ToolRuntime['register']>[0]) => { ctx.tools.register(definition); return () => undefined },
-      schemas: () => ctx.tools.schemas(),
+      getAll: () => ctx.tools.getAll(),
     } as unknown as ToolRuntime
   }
 
@@ -555,7 +555,7 @@ describe('REPL sub-dispatch resilience (O-3 daemon-crash fix; 0.2.2 pipeline car
     const { ctx } = await setupPresentation(fakeRuntime)
     registerEcho(ctx)
     const runtime = ctx.get('replRuntime') as FakeCellRuntime
-    const evalTool = createRunCellTool(minimalView(ctx), new ToolExecutionPipeline(ctx), {
+    const evalTool = createRunCellTool(minimalView(ctx), new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) }), {
       requireRuntime: () => runtime,
       maxParallel: 2,
       shapeDispatchLog: async dispatch => dispatch.content,
@@ -595,7 +595,7 @@ describe('REPL sub-dispatch resilience (O-3 daemon-crash fix; 0.2.2 pipeline car
     // symbol this plugin imports) died with the symbol itself: 0.2.2's
     // carrier is a plugin-built ToolExecutionPipeline, immune to dual-copy
     // symbol drift by construction. This locks the new carrier shape.
-    const pipeline = new ToolExecutionPipeline(ctx)
+    const pipeline = new ToolExecutionPipeline(ctx, { get: (name, scope) => ctx.tools.get(name, scope) })
     expect(typeof pipeline.prepare).toBe('function')
     expect(typeof pipeline.dispatch).toBe('function')
     expect(typeof pipeline.complete).toBe('function')

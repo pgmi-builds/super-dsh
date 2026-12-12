@@ -100,6 +100,26 @@ function providerContext(home, { persistence = true } = {}) {
   return ctx;
 }
 
+test("createFromData closes handed-over data when Claude identity is invalid", async () => {
+  const home = mkdtempSync(join(tmpdir(), "superd-claude-provider-"));
+  const ctx = providerContext(home);
+  const provider = new ClaudeProvider(ctx);
+  let closed = 0;
+  const data = { header: { id: "session-invalid" }, close: async () => { closed++; } };
+  await assert.rejects(() => provider.createFromData(ctx, data, { mode: "create" }), /route B is not wired/);
+  assert.equal(closed, 1);
+});
+
+test("createFromData restore closes data when no Claude mapping exists", async () => {
+  const home = mkdtempSync(join(tmpdir(), "superd-claude-provider-"));
+  const ctx = providerContext(home);
+  const provider = new ClaudeProvider(ctx);
+  let closed = 0;
+  const data = { header: { id: "session-unknown" }, close: async () => { closed++; } };
+  await assert.rejects(() => provider.createFromData(ctx, data, { mode: "restore" }), /no Claude session is recorded/);
+  assert.equal(closed, 1);
+});
+
 test("create fails closed when the DSH id carries no UUID (route B is not wired in V1)", async () => {
   const home = mkdtempSync(join(tmpdir(), "superd-claude-provider-"));
   const ctx = providerContext(home);

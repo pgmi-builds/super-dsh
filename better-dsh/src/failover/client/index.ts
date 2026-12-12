@@ -13,7 +13,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 // Type-only: pulls the `settings.general.item` slot-contract merge (the
 // General page status row's registration target).
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-// Type-only: the `ctx.remote` face with `remote.settings` / `remote.session`.
+// Type-only: the `ctx.remote` face with `remote.settings` / `remote.models`.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-settings/types'
 // Type-only: the `ctx.slots` face (renderer-owned composition registry).
@@ -38,7 +38,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 /** Required services (cordis fiber inject). */
-export const inject = ['slots', 'locale', 'remote', 'remote.settings', 'remote.session', 'configForms']
+export const inject = ['slots', 'locale', 'remote', 'remote.settings', 'remote.models', 'configForms']
 
 /**
  * Register the `failover` dictionaries and the General settings row.
@@ -67,7 +67,7 @@ export function apply(ctx: ClientContext): void {
       locale: NS,
       inject: (): FailoverRowInjected => ({
         catalog: async () => {
-          const response = await ctx.remote.session.modelCatalog()
+          const response = await ctx.remote.models.catalog()
           if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`)
           return response.value.groups.flatMap((group) =>
             group.models.map((model) => `${group.id}/${model.id}`),

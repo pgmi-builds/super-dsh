@@ -11,6 +11,8 @@ import { SettingsDescribeMirror } from '../../upstream/deepseek-harness/packages
 import { SettingsSchemaService } from '../../upstream/deepseek-harness/packages/client/ui-settings/src/client/schema.ts'
 import * as client from '../src/failover/client/index.ts'
 
+// Node source tests use the actual slot source, not its browser module-loader bundle.
+vi.mock('@deepseek-ai/dsh-client-ui-slots/client', () => import('../../upstream/deepseek-harness/packages/client/ui-slots/src/client/index.ts'))
 // Match the real renderer's React singleton; Better's build dependency has a separate copy.
 vi.mock('react', () => import('../../upstream/deepseek-harness/node_modules/.pnpm/node_modules/react/index.js'))
 vi.mock('../src/mobile/client/index.ts', () => ({ setupMobileLayout: () => {} }))
@@ -32,7 +34,7 @@ async function bench(initial: string[]) {
   } } as never, () => null)
   ctx.slots.register({ name: 'settings.onboarding', id: 'welcome-notice', order: -100 } as never, nativeWelcome)
   ctx.slots.register({ name: 'settings.onboarding', id: 'deepseek-official', order: 0 } as never, credentials)
-  new TestRemote(ctx, { settings: { describe: describeCall }, session: {} })
+  new TestRemote(ctx, { settings: { describe: describeCall }, models: {} })
   const mirror = new SettingsDescribeMirror({ remote: { settings: { describe: describeCall } } } as never)
   await ctx.plugin(ConfigForms, { mirror, schema: new SettingsSchemaService(ctx), persistence: 'host' }).await()
   ctx.provide('locale', { register: () => () => {} } as never)

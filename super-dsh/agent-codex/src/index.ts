@@ -31,18 +31,15 @@ import type {
   AgentOptions,
   AgentSetup,
   CreateAgentOptions,
+  CreateAgentFromDataOptions,
   ResumeAgentOptions,
 } from "@deepseek-ai/dsh-agent";
 import type { LlmRuntime } from "@deepseek-ai/dsh-llm";
-import {
-  SessionLogOffset,
-  SessionPreparation,
-  interruptedTurnClosers,
-  type Session,
-  type SessionEvent,
-  type SessionId,
-} from "@deepseek-ai/dsh-session";
-import type { SessionHandle, SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import type { Session, SessionId } from "@deepseek-ai/dsh-session";
+import { SessionPreparation } from "@deepseek-ai/dsh-session-store";
+import type { SessionData } from "@deepseek-ai/dsh-session-data";
+import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import { acquireSessionData, raceCancellation } from "./session-data-lifecycle.js";
 import { CodexAppServerClient, type ApprovalPolicy } from "./app-server-client.js";
 import { CodexAgent, type CodexAgentRuntimeInfo } from "./agent.js";
 import { CODEX_PROVIDER_ID, CodexLlmAdapter, routeIds } from "./adapter.js";
@@ -52,7 +49,7 @@ import { CodexProvidersGateway, syncFromNative } from "./codex-provider-gateway.
 import { readProviderStore, type CodexProviderEntry } from "./codex-providers.js";
 import { readNativeSelection } from "./codex-native-config.js";
 import { seedRoute } from "./codex-route.js";
-import { providerLaunch } from "./codex-launch.js";
+import { prepareProviderLaunch } from "./codex-launch.js";
 import { CodexResumeError, sessionRecord, upsertSession, type CodexSessionRecord } from "./session-map.js";
 import { codexApprovalMode, defaultPermissionPreset, envApprovalMode, presetFromEvents, sandboxModeForPreset } from "./permission.js";
 
@@ -79,26 +76,18 @@ const trace = (...parts: unknown[]): void => {
  * event subscription — ten minutes is the granularity the ruling asked for.
  */
 const SYNC_INTERVAL_MS = 600_000;
-/** An owned write handle plus the count of events already stored through it. */
-interface StoredSession {
-  readonly handle: SessionHandle;
-  storedCount: number;
-}
 
-/** Open a read handle, pull the complete stored log, close. */
-async function readStoredEvents(
-  persistence: SessionPersistence,
-  id: SessionId,
-  signal?: AbortSignal,
-): Promise<readonly SessionEvent[]> {
-  const handle = await persistence.open(id, "read", signal === undefined ? {} : { signal });
+async function acquireForOwner(ownerCtx: Context, signal: AbortSignal | undefined, acquire: (signal: AbortSignal) => Promise<SessionData>): Promise<SessionData> {
+  ownerCtx.fiber.assertActive();
+  const ownerAbort = new AbortController();
+  const unfollow = ownerCtx.effect(() => () => ownerAbort.abort(new Error("Codex session owner disposed during data acquisition")), "codexProvider.dataAcquisition");
+  const combined = signal === undefined ? ownerAbort.signal : AbortSignal.any([ownerAbort.signal, signal]);
   try {
-    return (await handle.read(0, undefined, signal === undefined ? {} : { signal })).events;
+    return await acquireSessionData(() => acquire(combined), combined);
   } finally {
-    await handle.close();
+    await unfollow();
   }
 }
-
 export class CodexProvider extends Service implements AgentFactory {
   /**
    * `agentDefaultModel` and `settings` are load-bearing, not decorative (OMP
@@ -110,7 +99,7 @@ export class CodexProvider extends Service implements AgentFactory {
    * #registerDefaultModel never fires — the picker keeps advertising a model no
    * adapter in this world serves.
    */
-  static inject: string[] = ["agents", "sessions", "llm", "agentDefaultModel", "settings"];
+  static inject: string[] = ["agents", "sessions", "sessionData", "llm", "agentDefaultModel", "settings"];
 
   /** Plain holder — prevents Cordis re-tracing the factory's ctx through a caller shadow. */
   private readonly runtime: { ctx: Context };
@@ -132,10 +121,18 @@ export class CodexProvider extends Service implements AgentFactory {
   private routes: { replace(providers: string[]): void } | undefined;
   /** Epoch ms of the last reconcile with the user's `config.toml`. */
   private syncedAt: number | undefined;
+  private readonly factoryAbort = new AbortController();
+  private readonly ownedHandles = new Set<AgentHandle>();
+  private readonly operations = new Set<Promise<AgentHandle>>();
 
   constructor(ctx: Context) {
     super(ctx, "codexProvider");
     this.runtime = { ctx };
+    ctx.effect(() => async () => {
+      this.factoryAbort.abort(new Error("Codex provider unloaded"));
+      await Promise.allSettled([...this.operations]);
+      await Promise.all([...this.ownedHandles].map((handle) => handle.dispose()));
+    }, "codexProvider.ownedAgents");
     // Native-home ruling (2026-09-17): the Codex CLI keeps its own native home
     // (~/.codex; $CODEX_HOME overrides in tests) — the adapter never redirects
     // it and never seeds config into it. this.home is only the world's DSH
@@ -282,24 +279,6 @@ export class CodexProvider extends Service implements AgentFactory {
   }
 
   /**
-   * Take a fresh session's write ownership. Nothing is appended here: the
-   * constructor seed (which never re-emits through `session/event`) is stored
-   * by `appendUnstoredSuffix` at the publication commit point, so a failed or
-   * cancelled setup closes an unmaterialized handle and leaves no residue.
-   */
-  private async createStoredSession(
-    persistence: SessionPersistence,
-    session: Session,
-    signal?: AbortSignal,
-  ): Promise<StoredSession> {
-    const handle = await persistence.create(session.header, {
-      inheritedEventCount: session.inheritedEventCount,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    return { handle, storedCount: 0 };
-  }
-
-  /**
    * Runtime facts the agent stamps into the log and needs to launch a child:
    * Codex's own system prompt (rollout HEAD `base_instructions`, readable once
    * the thread exists), the launch that pins a provider, and the provider's own
@@ -316,10 +295,10 @@ export class CodexProvider extends Service implements AgentFactory {
       // The whole on-the-fly mechanism in one call: the agent asks for the
       // argv/env that pin a provider, and gets them without a single write to
       // the user's home (the per-provider model catalog is ours).
-      launchFor: (providerId: string) => {
+      launchFor: (providerId: string, signal?: AbortSignal) => {
         const entry = this.providerEntry(providerId);
         if (entry === undefined && providerId === OPENAI_OAUTH_ID) throw new Error("OpenAI OAuth authentication is unavailable; sign in using Codex");
-        return entry === undefined ? undefined : providerLaunch(this.home, codexHome, entry);
+        return entry === undefined ? undefined : prepareProviderLaunch(this.home, codexHome, entry, signal);
       },
       contextWindowFor: (providerId: string, model: string) => {
         const entry = this.providerEntry(providerId);
@@ -460,10 +439,67 @@ export class CodexProvider extends Service implements AgentFactory {
       () => this.runtime.ctx.agents.get(sessionId as SessionId) as never);
   }
 
-  async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+  private trackOperation(operation: Promise<AgentHandle>): Promise<AgentHandle> {
+    this.operations.add(operation);
+    void operation.finally(() => this.operations.delete(operation)).catch(() => {});
+    return operation;
+  }
+
+  createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    return this.trackOperation(this.createAgentOwned(ownerCtx, options));
+  }
+
+  private async createAgentOwned(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    if (options.meta?.parentSession !== undefined) {
+      throw new Error(`cannot fork session "${options.meta.parentSession}" onto the Codex provider: Codex has no native session fork`);
+    }
+    this.requirePersistence("create");
+    const factorySignal = options.signal === undefined ? this.factoryAbort.signal : AbortSignal.any([this.factoryAbort.signal, options.signal]);
+    const data = await acquireForOwner(ownerCtx, factorySignal, (signal) =>
+      this.runtime.ctx.sessionData.create(options.sessionId, options.meta, { ...options, signal }));
+    return this.createFromData(ownerCtx, data, {
+      mode: "create", agentOptions: options.agentOptions, setup: options.setup, signal: options.signal,
+    });
+  }
+
+  createFromData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    return this.trackOperation(this.createFromDataOwned(ownerCtx, data, options));
+  }
+
+  private async createFromDataOwned(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    try {
+      const signal = options.signal === undefined ? this.factoryAbort.signal : AbortSignal.any([this.factoryAbort.signal, options.signal]);
+      signal.throwIfAborted();
+      ownerCtx.fiber.assertActive();
+      if (options.mode === "create" && data.header.parentSession !== undefined) {
+        throw new Error(`cannot fork session "${data.header.parentSession}" onto the Codex provider: Codex has no native session fork`);
+      }
+      const scoped = { ...options, signal };
+      const handle = options.mode === "create"
+        ? await this.createWithData(ownerCtx, data, scoped)
+        : await this.resumeWithData(ownerCtx, data, scoped);
+      if (signal.aborted) {
+        await handle.dispose();
+        signal.throwIfAborted();
+      }
+      const owned: AgentHandle = {
+        agent: handle.agent,
+        dispose: async () => {
+          try { await handle.dispose(); } finally { this.ownedHandles.delete(owned); }
+        },
+      };
+      this.ownedHandles.add(owned);
+      return owned;
+    } catch (error) {
+      await data.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  private async createWithData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
     const loopCtx = this.runtime.ctx;
-    const id = options.sessionId;
-    const meta = options.meta ?? {};
+    const id = data.header.id;
+    const meta = data.header;
     const cwd = meta.cwd;
 
     // Fork (the apiproxy's `session.fork`) seeds a copied-turn prefix but
@@ -475,11 +511,6 @@ export class CodexProvider extends Service implements AgentFactory {
         `cannot fork session "${meta.parentSession}" onto the Codex provider: Codex has no native session fork`,
       );
     }
-
-    // The DSH session log is this factory's write path (2026-09-16): without
-    // the upstream persistence service a created session would persist
-    // nothing, so require it up front.
-    const persistence = this.requirePersistence("create");
 
     // App-server line (2026-10-03): the thread's LAUNCH posture still needs a
     // decision here — the Dash session does not exist yet (it is prepared +
@@ -508,15 +539,10 @@ export class CodexProvider extends Service implements AgentFactory {
     // its route from turn one.
 
 
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-      ...(meta === undefined ? {} : { meta }),
-      ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
-    }));
-    let stored: StoredSession | undefined;
+    let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      stored = await this.createStoredSession(persistence, preparation.session, options.signal);
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "create" }));
       // Identity record BEFORE publication: the DSH id → Codex thread pairing
       // (threadId null until the first turn) is what resume resolves.
       upsertSession(this.home, String(id), {
@@ -537,22 +563,46 @@ export class CodexProvider extends Service implements AgentFactory {
         client,
         "startup",
         { enterSession: true, preparation },
-        stored,
+        data,
         this.agentRuntime(client, id, spawnCwd),
+        options.signal,
       );
     } catch (error) {
       trace(`create ${id} THREW: ${String(error)}`);
       client.close();
-      if (!handedOff) await stored?.handle.close().catch(() => { });
       throw error;
     } finally {
-      if (!handedOff) preparation[Symbol.dispose]();
+      if (!handedOff) preparation?.[Symbol.dispose]();
     }
   }
 
-  async resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
-    const loopCtx = this.runtime.ctx;
+  resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+    return this.trackOperation(this.resumeOwned(ownerCtx, options));
+  }
+
+  private async resumeOwned(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+    options.signal?.throwIfAborted();
+    this.factoryAbort.signal.throwIfAborted();
+    this.requirePersistence("resume");
     const id = options.resumeSessionId;
+    const record = sessionRecord(this.home, String(id));
+    if (record === undefined) throw new CodexResumeError("SESSION_MAP_MISS", `cannot resume session "${id}": no Codex thread is recorded for this Dash session id`);
+    if (record.resumable === false) throw new CodexResumeError("NATIVE_REJECTED", `cannot resume session "${id}": its Codex thread ${record.threadId} was rejected by the native runtime in an earlier attempt`);
+    if (record.threadId !== null && readRolloutHead(resolveCodexHome(), record.threadId) === undefined) {
+      throw new CodexResumeError("ROLLOUT_MISSING", `cannot resume session "${id}": no rollout for Codex thread ${record.threadId} exists in the current Codex home (${resolveCodexHome()})`);
+    }
+    if (validatedCwd(record.cwd) === undefined) throw new Error(`cannot resume session "${id}": its recorded working directory no longer exists`);
+    const factorySignal = options.signal === undefined ? this.factoryAbort.signal : AbortSignal.any([this.factoryAbort.signal, options.signal]);
+    const data = await acquireForOwner(ownerCtx, factorySignal, (signal) =>
+      this.runtime.ctx.sessionData.open(options.resumeSessionId, { mode: "write", signal }));
+    return this.createFromData(ownerCtx, data, {
+      mode: "restore", agentOptions: options.agentOptions, setup: options.setup, signal: options.signal,
+    });
+  }
+
+  private async resumeWithData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    const loopCtx = this.runtime.ctx;
+    const id = data.header.id;
 
     // Identity (2026-09-16 "mapping only", reaffirmed 2026-09-18): the DSH
     // session id resolves through the adapter-owned map — the thread id is
@@ -561,7 +611,6 @@ export class CodexProvider extends Service implements AgentFactory {
     // the discovery tier violated the design — DSH log is the transcript
     // authority; the native home contributes config/settings only). Every
     // miss fails closed with a stable code (CodexResumeError).
-    const persistence = this.requirePersistence("resume");
     const record = sessionRecord(this.home, String(id));
     trace(`resume id=${id} record=${record === undefined ? "MISSING" : record.threadId ?? "NO-THREAD"}${record?.resumable === false ? " (marked not resumable)" : ""}`);
     if (record === undefined) {
@@ -570,7 +619,8 @@ export class CodexProvider extends Service implements AgentFactory {
         `cannot resume session "${id}": no Codex thread is recorded for this Dash session id`,
       );
     }
-    if (record.threadId === null && (await readStoredEvents(persistence, id, options.signal)).some(event =>
+    const events = await data.readEvents();
+    if (record.threadId === null && events.some(event =>
       event.type === "turn/start" || event.type === "user/message" || event.type === "assistant/message"
     )) {
       // C2: never auto-start a fresh thread — the session's history is in the
@@ -617,7 +667,7 @@ export class CodexProvider extends Service implements AgentFactory {
       envMode !== undefined
         ? envMode
         : record.preset ??
-        presetFromEvents(await readStoredEvents(persistence, id, options.signal)) ??
+        presetFromEvents(events) ??
         defaultPermissionPreset(loopCtx);
     const approvalPolicy = codexApprovalMode(preset) as ApprovalPolicy;
     const sandboxMode = sandboxModeForPreset(preset);
@@ -636,28 +686,10 @@ export class CodexProvider extends Service implements AgentFactory {
     });
 
 
-    let handle: SessionHandle | undefined;
-    let stored: StoredSession | undefined;
     let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      // Taking write ownership FIRST excludes a concurrent resume of the same
-      // id (a live agent's handle holds the claim in this process).
-      handle = await persistence.open(id, "write", options.signal === undefined ? {} : { signal: options.signal });
-      // Crash repair belongs to the agent layer: an interrupted final turn
-      // receives synthetic closers appended through the same handle.
-      const cold = await handle.read(0, undefined, options.signal === undefined ? {} : { signal: options.signal });
-      const closers = interruptedTurnClosers(cold.events);
-      if (closers.length > 0) await handle.append(closers);
-      preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-        seed: [...cold.events, ...closers],
-        meta: structuredClone(handle.header),
-        inheritedEventCount: handle.inheritedEventCount,
-        eventState: cold.eventState,
-      }));
-      stored = { handle, storedCount: cold.events.length + closers.length };
-      trace(`resume id=${id} seeded ${cold.events.length} events (+${closers.length} closers)`);
-      handle = undefined; // ownership passes to setupAndPublish
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "restore" }));
       this.followThreadId(id, client);
       handedOff = true;
       return await setupAndPublish(
@@ -670,13 +702,13 @@ export class CodexProvider extends Service implements AgentFactory {
         client,
         "resume",
         { enterSession: true, preparation },
-        stored,
+        data,
         this.agentRuntime(client, id, spawnCwd),
+        options.signal,
       );
     } catch (error) {
       trace(`resume ${id} THREW: ${String(error)} | stack=${error instanceof Error ? error.stack?.slice(0, 400) : "n/a"}`);
       client.close();
-      if (!handedOff) await handle?.close().catch(() => { });
       throw error;
     } finally {
       if (!handedOff) preparation?.[Symbol.dispose]();
@@ -717,22 +749,9 @@ export class CodexProvider extends Service implements AgentFactory {
 }
 
 /**
- * Durable flush of the session's pre-publication suffix. Constructor seed
- * markers and setup-window events never re-emit through `session/event`, so
- * publication must push them through the handle before live events start
- * routing into it. Advances by what was stored (an event appended during the
- * await stays unstored for the next flush).
- */
-async function appendUnstoredSuffix(stored: StoredSession, session: Session): Promise<void> {
-  const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
-  if (suffix.length > 0) await stored.handle.append(suffix);
-  stored.storedCount += suffix.length;
-}
-
-/**
  * Shared creation/resume transaction: build the agent over the prepared
- * session, run unpublished setup, flush the unstored suffix, and publish both
- * in order; the owned storage handle is drained (closed) on teardown. Kept as
+ * session, flush before entering it, run setup, and publish the agent; the
+ * owned data is closed on teardown. Kept as
  * a module-level function (not a private method) because Cordis exposes the
  * provider through a tracing proxy, which breaks hard-private (`#`) receivers.
  */
@@ -746,8 +765,9 @@ async function setupAndPublish(
   client: CodexAppServerClient,
   source: "startup" | "resume",
   opts: { enterSession: boolean; preparation?: SessionPreparation },
-  stored: StoredSession,
+  data: SessionData,
   runtimeInfo: CodexAgentRuntimeInfo,
+  signal?: AbortSignal,
 ): Promise<AgentHandle> {
   let detachSession: (() => void) | undefined;
   let detachAgent: (() => void) | undefined;
@@ -755,7 +775,11 @@ async function setupAndPublish(
   // Late-bound teardown the agent triggers itself after its idle window
   // expires (see CodexAgent's idle exit) — defined only after publication.
   let idleExit: (() => void) | undefined;
+  const ownerAbort = new AbortController();
+  let unfollowSetup: (() => void | Promise<void>) | undefined;
+  const setupSignal = signal === undefined ? ownerAbort.signal : AbortSignal.any([ownerAbort.signal, signal]);
   try {
+    unfollowSetup = ownerCtx.effect(() => () => ownerAbort.abort(new Error(`Codex agent "${id}" owner disposed during setup`)), `codexProvider.setup(${id})`);
     // Build the agent shim over the session and the live client.
     agent = new CodexAgent(loopCtx, id, agentOptions, session, client, () => idleExit?.(), runtimeInfo);
 
@@ -796,39 +820,38 @@ async function setupAndPublish(
     // #emitSystemMessage: a freshly created session announces completely
     // blank, so the backend takes zero part in the UI's new-session draft.
 
-    // Composition-only setup on the unpublished agent scope.
-    const commit = await setup?.(agent.ctx, agent);
-
-    // Publish: flush the unstored suffix (seed + setup-window events) through
-    // the owned handle, then enter both session and agent, announce in order,
-    // and signal session-start. The commit runs immediately before
-    // publication.
-    commit?.commit();
-    await appendUnstoredSuffix(stored, session);
+    setupSignal.throwIfAborted();
+    ownerCtx.fiber.assertActive();
+    // The data's unpublished suffix must be flushed before live event routing.
+    await data.flush();
+    setupSignal.throwIfAborted();
+    ownerCtx.fiber.assertActive();
 
     if (opts.enterSession) {
       detachSession = agent.ctx.sessions.enter(session);
       agent.ctx.sessions.announce(session);
     }
+    const commit = await raceCancellation(setup?.(agent.ctx, agent), setupSignal);
+    setupSignal.throwIfAborted();
+    ownerCtx.fiber.assertActive();
+    commit?.commit();
     detachAgent = loopCtx.agents.enter(agent);
     // 0.1.6: announce(agent, source) is required, async, and emits agent/created
     // itself — the manual agent/session-start emission is gone upstream.
-    await loopCtx.agents.announce(agent, source);
+    await loopCtx.agents.announce(agent, source, setupSignal);
+    setupSignal.throwIfAborted();
 
-    let disposed = false;
+    let disposing: Promise<void> | undefined;
     let unfollowOwner: (() => void) | undefined;
-    const dispose = async (): Promise<void> => {
-      if (disposed) return;
-      disposed = true;
+    const dispose = (): Promise<void> => disposing ??= Promise.resolve().then(async () => {
       trace(`dispose() called for agent ${id} (source=${source})`);
       unfollowOwner?.();
-      await agent?.dispose();
-      detachAgent?.();
-      detachSession?.();
-      // Drain queued appends; a durability failure surfaces to the caller
-      // (the owner-unload and idle-exit paths log it).
-      await stored.handle.close();
-    };
+      try {
+        await agent?.dispose();
+      } finally {
+        try { await data.close(); } finally { detachAgent?.(); detachSession?.(); }
+      }
+    });
     idleExit = () => {
       void dispose().catch((error) => {
         loopCtx.logger.warn(`codex-provider: teardown of ${id} failed: ${String(error)}`);
@@ -848,12 +871,13 @@ async function setupAndPublish(
     // the announcements (e.g. a persistence listener rejecting the session)
     // must not leave a live-but-dead entry the API resolver would serve.
     trace(`setupAndPublish ${id} FAILED: ${String(error)}`);
+    await agent?.dispose().catch(() => { });
+    client.close();
     detachAgent?.();
     detachSession?.();
-    void agent?.dispose().catch(() => { });
-    client.close();
     throw error;
   } finally {
+    await unfollowSetup?.();
     // Release the preparation's per-id reservation on every path (mirrors
     // the reference loop's unconditional dispose): the session it seeded is
     // already published above, so a same-process re-resume of this id can

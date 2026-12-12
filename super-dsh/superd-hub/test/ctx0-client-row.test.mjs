@@ -35,7 +35,7 @@ const ANCHOR = join(REPO_WT, 'upstream', 'deepseek-harness', 'apps', 'cli', 'pac
 /** The composite rows whose activation spawns a world or needs a scene. */
 const DISABLED_ROWS = [
   'agent-omp', 'agent-codex', 'agent-pi', 'agent-hermes', 'agent-agy',
-  'superd-join-claude', 'directory-picker-browse', 'directory-picker-browse-surface',
+  'superd-join-claude',
 ]
 
 function ctx0Home() {

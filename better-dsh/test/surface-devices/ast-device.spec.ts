@@ -10,7 +10,7 @@
  * rejects an input.
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -20,6 +20,7 @@ import type {
   AstReplaceResult,
 } from '../../src/devices/ast/types.ts'
 import {
+  astEditDisplayPath,
   registerAstDevices,
   summaries,
 } from '../../src/devices/ast/ast-device.ts'
@@ -164,6 +165,14 @@ describe('dvc://ast_grep (wasm engine)', () => {
 })
 
 describe('dvc://ast_edit (wasm engine)', () => {
+  it('handles Windows separators, sibling prefixes and different drives', () => {
+    const cwd = 'C:\\repo'
+    expect(astEditDisplayPath('C:\\repo\\src\\a.ts', cwd, path.win32)).toBe('src/a.ts')
+    expect(astEditDisplayPath('C:\\repo\\..named\\a.ts', cwd, path.win32)).toBe('..named/a.ts')
+    expect(astEditDisplayPath('C:\\repo-other\\a.ts', cwd, path.win32)).toBe('C:\\repo-other\\a.ts')
+    expect(astEditDisplayPath('D:\\repo\\a.ts', cwd, path.win32)).toBe('D:\\repo\\a.ts')
+  })
+
   it('previews without writing by default (dryRun defaults true)', async () => {
     registerAstDevices()
     const file = path.join(fixtureDir, 'a.ts')
@@ -176,7 +185,8 @@ describe('dvc://ast_edit (wasm engine)', () => {
 
     expect(result.applied).toBe(false)
     expect(result.totalReplacements).toBeGreaterThan(0)
-    expect(result.fileChanges[0]?.path).toBe(displayPath(file))
+    expect(result.fileChanges[0]?.path).toBe(file)
+    expect(result.changes.every((change) => change.path === file)).toBe(true)
     expect(readFileSync(file, 'utf8')).toBe(fixtureSource)
   })
 
@@ -251,6 +261,25 @@ describe('dvc://ast_edit (wasm engine)', () => {
     expect(result.applied).toBe(false)
     expect(result.totalReplacements).toBeGreaterThan(0)
     expect(result.fileChanges[0]?.path).toBe('a.ts')
+  })
+
+  it('reports nested workspace paths relatively and sibling-prefix paths absolutely', async () => {
+    const registry = fakeRegistry()
+    registerAstDevices(registry)
+    const cwd = path.join(fixtureDir, 'repo')
+    const sibling = path.join(fixtureDir, 'repo-other')
+    mkdirSync(path.join(cwd, '..named'), { recursive: true })
+    mkdirSync(sibling)
+    const inside = path.join(cwd, '..named', 'inside.ts')
+    const outside = path.join(sibling, 'outside.ts')
+    writeFileSync(inside, fixtureSource)
+    writeFileSync(outside, fixtureSource)
+    const result = await registry.devices.get('ast_edit')!.execute(
+      { ops: [{ pat: 'greet', out: 'salute' }], paths: [inside, outside] },
+      { cwd },
+    ) as AstReplaceResult
+    expect(result.fileChanges.map((change) => change.path)).toEqual(['..named/inside.ts', outside])
+    expect(new Set(result.changes.map((change) => change.path))).toEqual(new Set(['..named/inside.ts', outside]))
   })
 })
 

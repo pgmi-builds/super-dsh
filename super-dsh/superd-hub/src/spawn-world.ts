@@ -230,6 +230,12 @@ export async function spawnWorld(opts: SpawnWorldOptions) {
     stringifyWorldEntries(composed),
   )
   const patches: Parameters<typeof boot>[2] = []
+  // RC1's configuration editor recomposes from profile layers and overlay
+  // paths even when HMR is disabled. Insertions already live in cordis.yml;
+  // replay only row patches to preserve the world's spawn-time posture.
+  const replay = (opts.extraPatches ?? []).filter((patch) => !('insert' in patch))
+  const overlayPaths = replay.length === 0 ? [] : [join(profile.dir, 'world-reconcile.patch.yml')]
+  if (overlayPaths.length !== 0) writeFileSync(overlayPaths[0], stringifyWorldEntries(replay))
   if (process.env.SUPERD_TRACE === '1') {
     // Alignment diagnostics: what the world tree will actually compose.
     try {
@@ -254,10 +260,23 @@ export async function spawnWorld(opts: SpawnWorldOptions) {
   if (opts.host !== undefined) {
     try {
       const peerNames = new Set<string>()
-      for (const row of composed as ReadonlyArray<{ name?: unknown; inject?: unknown }>) {
+      for (const row of composed as ReadonlyArray<{ name?: unknown; inject?: unknown; config?: unknown }>) {
+        // The adaptive picker creates one of these entries at runtime rather
+        // than naming either backend in the configuration tree. Linked-world
+        // resolution still needs both names at that tree's peer gate.
+        if (row.name === '@deepseek-ai/dsh-host-directory-picker-auto') {
+          peerNames.add('@deepseek-ai/dsh-host-directory-picker-browse')
+          peerNames.add('@deepseek-ai/dsh-host-directory-picker-native')
+        }
+        // Configured Typert contributors resolve from the config tree even
+        // when they do not have a plugin row of their own.
+        const config = row.name === '@deepseek-ai/dsh-typert-loader' && row.config !== null && typeof row.config === 'object'
+          ? row.config as { packages?: unknown }
+          : undefined
         for (const specifier of [
           ...(typeof row.name === 'string' ? [row.name] : []),
           ...(Array.isArray(row.inject) ? row.inject.filter((s): s is string => typeof s === 'string') : []),
+          ...(Array.isArray(config?.packages) ? config.packages.filter((s): s is string => typeof s === 'string') : []),
         ]) {
           const bare = barePackageNameOf(specifier)
           if (bare !== undefined) peerNames.add(bare)
@@ -336,9 +355,8 @@ export async function spawnWorld(opts: SpawnWorldOptions) {
       cwd: process.cwd(),
       home: opts.home,
       startedBundles: profile.layers.map((l) => l.packageName),
-      // All bundle/profile/spawn patches are already materialized in cordis.yml.
-      // There are no argv overlay files to reread or replay on this child root.
-      overlayPaths: [],
+      // Spawn row patches must also survive configuration editor reconciliation.
+      overlayPaths,
       // rc.3 reads parsed overlays directly (`...context.overlays`). Keep its
       // documented empty input too; alpha2 consumes only overlayPaths.
       overlays: [],

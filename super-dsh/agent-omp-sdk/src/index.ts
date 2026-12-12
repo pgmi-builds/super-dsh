@@ -39,11 +39,13 @@ import type {
   AgentOptions,
   AgentSetup,
   CreateAgentOptions,
+  CreateAgentFromDataOptions,
   ResumeAgentOptions,
 } from "@deepseek-ai/dsh-agent";
 import type { LlmRuntime } from "@deepseek-ai/dsh-llm";
-import { SessionPreparation, SessionLogOffset, type Session, type SessionEvent, type SessionHeader, type SessionId } from "@deepseek-ai/dsh-session";
-import type { SessionHandle } from "@deepseek-ai/dsh-session-persistence";
+import { type Session, type SessionEvent, type SessionHeader, type SessionId } from "@deepseek-ai/dsh-session";
+import { SessionPreparation } from "@deepseek-ai/dsh-session-store";
+import type { SessionData } from "@deepseek-ai/dsh-session-data";
 import { LazyOmpRpc, type OmpAgentRpc } from "./lazy-rpc.js";
 import { createOmpSdkTransport, type OmpSdkTransport } from "./transport.js";
 import type { OmpSdkClient } from "./sdk-client.js";
@@ -75,6 +77,34 @@ function validatedCwd(cwd: string | undefined): string | undefined {
 const trace = (...parts: unknown[]): void => {
   if (process.env.OMP_TRACE === "1") process.stderr.write(`[omp-sdk-provider ${Date.now() % 1_000_000}] ${parts.join(" ")}\n`);
 };
+
+async function raceAbort<T>(pending: PromiseLike<T> | T, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let rejectAbort: (reason: unknown) => void = () => {};
+  const cancelled = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+  const onAbort = (): void => rejectAbort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try { return await Promise.race([pending, cancelled]); }
+  finally { signal.removeEventListener("abort", onAbort); }
+}
+
+async function acquireData(owner: Context, signal: AbortSignal | undefined, acquire: (signal: AbortSignal) => Promise<SessionData>): Promise<SessionData> {
+  owner.fiber.assertActive();
+  const ownerAbort = new AbortController();
+  const unfollow = owner.effect(() => () => ownerAbort.abort(new Error("agent owner disposed during data acquisition")));
+  const combined = signal === undefined ? ownerAbort.signal : AbortSignal.any([signal, ownerAbort.signal]);
+  let pending: Promise<SessionData> | undefined;
+  try {
+    combined.throwIfAborted();
+    pending = Promise.resolve().then(() => acquire(combined));
+    const data = await raceAbort(pending, combined);
+    combined.throwIfAborted();
+    return data;
+  } catch (error) {
+    if (combined.aborted && pending !== undefined) void pending.then(data => data.close().catch(() => {}), () => {});
+    throw error;
+  } finally { await unfollow(); }
+}
 /**
  * Whether any live OMP session currently holds the SDK transport's child.
  *
@@ -96,25 +126,6 @@ export function liveOmpSessionExists(sessions: Iterable<OmpAgentRpc>): boolean {
   return false;
 }
 
-/**
- * The slice of `ctx.sessionPersistence` (dsh-session-persistence v2) resume
- * depends on. Typed locally so the plugin needs no dependency surface beyond
- * the handle read: `open(id, "read")` + `handle.read()` restore the durable
- * log — the v2 replacement for the removed `load`/`prepare` pair.
- */
-interface SessionPersistenceSlice {
-  create(
-    header: SessionHeader,
-    options?: { inheritedEventCount?: SessionLogOffset; signal?: AbortSignal },
-  ): Promise<SessionHandle>;
-  open(
-    id: SessionId,
-    access: "read" | "write",
-    options?: { signal?: AbortSignal },
-  ): Promise<SessionHandle>;
-}
-
-/** Open a read handle, pull the complete stored log, close. */
 /** The slice of `ctx.workspaceRegistry` the boot workspace-reconcile reads. */
 interface WorkspaceEntitySlice {
   readonly id: string;
@@ -138,7 +149,7 @@ export class OmpProvider extends Service implements AgentFactory {
    * `saveSelection` in #syncModelDefaultTick silently no-ops, and a fresh
    * session inherits the unserved native default → `session/model-unavailable`.
    */
-  static inject: string[] = ["agents", "sessions", "llm", "agentDefaultModel", "settings"];
+  static inject: string[] = ["agents", "sessions", "sessionData", "llm", "agentDefaultModel", "settings"];
 
   /** Plain holder — prevents Cordis re-tracing the factory's ctx through a caller shadow. */
   private readonly runtime: { ctx: Context };
@@ -372,177 +383,61 @@ export class OmpProvider extends Service implements AgentFactory {
   }
 
   async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
-    const loopCtx = this.runtime.ctx;
-    const id = options.sessionId;
-    const meta = options.meta ?? {};
-    const cwd = meta.cwd;
-
-    // Fork (the apiproxy's `session.fork`) seeds a copied-turn prefix but OMP
-    // has no native fork: the child spawned below would start with an EMPTY
-    // context while the UI renders the copied history, and after a restart
-    // even that history would vanish (OMP's transcript holds only post-fork
-    // traffic). Fail the fork cleanly at the factory boundary instead of
-    // splitting the two surfaces. `parentSession` in create metadata is set
-    // only by the fork path (subagents go through ctx.subagents instead).
-    if (meta.parentSession !== undefined) {
-      throw new Error(
-        `cannot fork session "${meta.parentSession}" onto the OMP provider: OMP has no native session fork`,
-      );
-    }
-
-    // Approval policy is pinned at OMP launch — but it is NOT frozen here.
-    // The Dash session is prepared (and `pinInitialPermission`-stamped) only
-    // inside setupAndPublish, AFTER this wrapper exists, and the new-chat
-    // `/permission` pick arrives as a later `permission/preset`; the child
-    // materializes on the first prompt. The launch flag is therefore resolved
-    // at spawn time from the session's own events
-    // (`resolveSpawnPermission`), with the composition default as the fallback
-    // and OMP_APPROVAL_MODE (headless runs) as the override.
-
-    // Backend takes ZERO part in the UI's browser-local new-session draft:
-    // no sidecar child, no SDK runtime fetch, no transcript, no index row, no
-    // session events — the session announces blank, exactly like the native
-    // agent-loop factory's in-process agent. The child (and the runtime it runs
-    // on) materializes on the first prompt (`LazyOmpRpc` → `OmpSdkSidecar` →
-    // `ensureSdkRuntime`); `adoptSpawnedChild` writes the index row and the
-    // supervisor's held baseline at that moment, so a draft abandoned before
-    // the first prompt costs and leaves NOTHING server-side.
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-      ...(meta === undefined ? {} : { meta }),
-    }));
-    const session = preparation.session;
-    const spawnPermission = (): { approvalMode: string; preset: string | undefined } =>
-      resolveSpawnPermission(session.snapshotEvents(), defaultPermissionPreset(loopCtx), envApprovalMode());
-    const rpc = this.transport.create({
-      spawnArgs: () => ["--approval-mode", spawnPermission().approvalMode],
-      cwd,
-    });
-    // The prepared header is the single source of truth for the row the
-    // first-spawn adoption writes: v2 folds header identity across
-    // live/listed/loaded observations, so created_at/cwd must be copied from
-    // it verbatim (an independent Date.now() would SOURCE_CONFLICT the id).
-    const header = preparation.session.header;
-    // dsh-shape-session-log (producer role): open the native dsh session log
-    // write handle now. The jsonl backend routes live `session/event` appends
-    // into this handle by session id; we own the handle and close it on teardown
-    // (mirrors agent-loop's createStoredSession).
-    const persistence = loopCtx.get("sessionPersistence") as SessionPersistenceSlice | undefined;
-    const stored = persistence === undefined
-      ? undefined
-      : { handle: await persistence.create(header, { inheritedEventCount: preparation.session.inheritedEventCount }) };
-    rpc.onSpawned((client) => {
-      void adoptSpawnedChild(id, header, client, spawnPermission().preset);
-    });
-
-    // Nothing can fail from the child here (none exists yet); the publish
-    // transaction below unwinds its own half-published state on failure — its
-    // catch calls rpc.close(), a no-op until the first prompt spawns.
-    const handle = await setupAndPublish(loopCtx, ownerCtx, id, options.agentOptions ?? {}, options.setup, session, rpc, "startup", { enterSession: true, preparation, stored });
-    return this.registerHeld(id, "", handle, rpc);
+    if (options.meta?.parentSession !== undefined) throw new Error(`cannot fork session "${options.meta.parentSession}" onto the OMP provider: OMP has no native session fork`);
+    const data = await acquireData(ownerCtx, options.signal, signal => this.runtime.ctx.sessionData.create(options.sessionId, options.meta, { ...options, signal }));
+    return this.createFromData(ownerCtx, data, { mode: "create", agentOptions: options.agentOptions, setup: options.setup, signal: options.signal });
   }
 
   async resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
     const loopCtx = this.runtime.ctx;
-    const id = options.resumeSessionId;
-    // dsh-shape-session-log (dual storage): the dsh session log is the replay
-    // of record; the OMP app-home session file is the live runtime's OWN
-    // context. Resume opens BOTH — never feed the old dsh transcript back to
-    // OMP: OMP re-opens its own file and only receives the NEW user prompt.
-    const persistence = loopCtx.get("sessionPersistence") as SessionPersistenceSlice | undefined;
-    if (persistence === undefined) {
-      throw new Error(`cannot resume session "${id}": session persistence is not configured`);
-    }
+    if (loopCtx.get("sessionPersistence") === undefined) throw new Error(`cannot resume session "${options.resumeSessionId}": session persistence is not configured`);
+    const data = await acquireData(ownerCtx, options.signal, signal => loopCtx.sessionData.open(options.resumeSessionId, { mode: "write", signal }));
+    return this.createFromData(ownerCtx, data, { mode: "restore", agentOptions: options.agentOptions, setup: options.setup, signal: options.signal });
+  }
 
-    // dsh side: take write ownership of the dsh log and read its full seed.
-    const sig = options.signal === undefined ? undefined : { signal: options.signal };
-    let stored: SessionHandle;
-    let coldRead: Awaited<ReturnType<SessionHandle["read"]>>;
-    try {
-      stored = await persistence.open(id, "write", sig);
-      coldRead = await stored.read(0, undefined, sig);
-    } catch (error) {
-      throw new Error(`cannot resume session "${id}": dsh session log is unreadable (${String(error)})`);
-    }
-
-    // OMP side: locate the app-home session file via the bridge-store pairing
-    // recorded at first spawn (adoptSpawnedChild stores the SDK-reported file).
-    // A BLANK draft has no OMP counterpart and no context to resume: the host
-    // resumes any persisted id (createOrAdopt), and the UI's new-chat persists
-    // an empty session first — so start a FRESH OMP session for it instead of
-    // failing. A session with real content has no OMP context we may feed the
-    // runtime (never replay the dsh transcript into OMP): fail loudly.
-    const record = resolveEntryById(id);
-    trace(`resume id=${id} record=${record === undefined ? "MISSING" : record.ompSessionFile}`);
-    const hasContent = coldRead.events.some((event) => event.type === "turn/start" || event.type === "user/message" || event.type === "assistant/message");
-    if (record === undefined && hasContent) {
-      throw new Error(`cannot resume session "${id}": no OMP session is recorded for this Dash session id`);
-    }
-    const freshOmp = record === undefined;
-    const ompFile = record?.ompSessionFile;
-    const spawnCwd = validatedCwd(record?.cwd) ?? validatedCwd(stored.header.cwd);
-
-    // Approval mode: the session's own last `permission/preset` (= what the
-    // `/permission` pick wrote, or the event synthesized at create), with the
-    // bridge-index row as the fallback for logs that predate the event. Resolved
-    // AT SPAWN so a pick made after this resume but before the first prompt
-    // still reaches the child; OMP_APPROVAL_MODE (headless) wins.
-
-    // OMP live runtime — ALWAYS LAZY (lazy-transport ruling, both branches).
-    // Opening/replaying a persisted session in the WebUI promotes it through
-    // history.follow → resume; a read-only visit must NOT materialize the OMP
-    // child. `LazyOmpRpc` spawns on the FIRST dispatch (prompt/followUp/steer/
-    // ensureStarted in #startTurn); passive queries synthesize without a child.
-    // Blank draft: no app-home file exists yet — the child adopts a fresh OMP
-    // session on first prompt (adoptSpawnedChild then writes the mapping).
-    // With content: the child re-attaches its OWN app-home file via --resume
-    // (never the dsh transcript); the mapping already exists in the bridge
-    // store, so no adoption hook is needed.
-    // Both branches are LAZY and both resolve their launch flag at spawn; both
-    // also defer the SDK runtime fetch (which rides the same first dispatch).
+  async createFromData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    const loopCtx = this.runtime.ctx;
+    const id = data.header.id;
+    let preparation: SessionPreparation | undefined;
     let rpc: LazyOmpRpc | undefined;
-
+    const ownerAbort = new AbortController();
+    let unfollowOwner: (() => Promise<void> | void) | undefined;
     try {
-      // Fresh attach: seed the dsh session from the dsh log (native replay),
-      // header identity folded from the stored header verbatim.
-      const preparation = SessionPreparation.create(
-        loopCtx.sessions.prepare(id, {
-          seed: [...coldRead.events],
-          meta: structuredClone(stored.header),
-          inheritedEventCount: stored.inheritedEventCount,
-          eventState: coldRead.eventState,
-        }),
-      );
-      const rowPreset = (): string | undefined =>
-        getBridgeStore()?.byDshId(String(id))?.permission_preset ?? undefined;
-      trace(`resume id=${id} seeded from dsh session log (${coldRead.events.length} events), approval=resolve-at-spawn (row fallback ${rowPreset() ?? "none"})${freshOmp ? " fresh-omp" : ""}`);
-      const spawnPermission = (): { approvalMode: string; preset: string | undefined } =>
-        resolveSpawnPermission(
-          preparation.session.snapshotEvents(),
-          rowPreset(),
-          envApprovalMode(),
-        );
-      if (ompFile === undefined) {
-        const lazy = this.transport.create({
-          spawnArgs: () => ["--approval-mode", spawnPermission().approvalMode],
-          cwd: spawnCwd,
-        });
-        lazy.onSpawned((client) => { void adoptSpawnedChild(id, stored.header, client, spawnPermission().preset); });
-        rpc = lazy;
-      } else {
-        rpc = this.transport.create({
-          spawnArgs: () => ["--approval-mode", spawnPermission().approvalMode, "--resume", ompFile],
-          cwd: spawnCwd,
-        });
+      ownerCtx.fiber.assertActive();
+      unfollowOwner = ownerCtx.effect(() => () => ownerAbort.abort(new Error(`agent "${id}" owner disposed during setup`)));
+      const signal = options.signal === undefined ? ownerAbort.signal : AbortSignal.any([options.signal, ownerAbort.signal]);
+      if (options.mode === "create" && (data.header.isSeeded || data.header.parentSession !== undefined)) {
+        throw new Error(`cannot fork session "${data.header.parentSession}" onto the OMP provider: OMP has no native session fork`);
       }
-      const handle = await setupAndPublish(loopCtx, ownerCtx, id, options.agentOptions ?? {}, options.setup, preparation.session, rpc, "resume", { enterSession: true, preparation, stored: { handle: stored, written: coldRead.events.length } });
+      // An already-cancelled handover still constructs restore markers in memory.
+      const events = signal.aborted ? await data.readEvents() : await raceAbort(data.readEvents(), signal);
+      const record = options.mode === "restore" ? resolveEntryById(id) : undefined;
+      const hasContent = events.some((event) => event.type === "turn/start" || event.type === "user/message" || event.type === "assistant/message");
+      if (options.mode === "restore" && record === undefined && hasContent) {
+        throw new Error(`cannot resume session "${id}": no OMP session is recorded for this Dash session id`);
+      }
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: options.mode }));
+      if (options.mode === "restore" && !signal.aborted) await data.flush();
+      signal.throwIfAborted();
+      const ompFile = record?.ompSessionFile;
+      const spawnCwd = validatedCwd(record?.cwd) ?? validatedCwd(data.header.cwd);
+      const rowPreset = (): string | undefined => getBridgeStore()?.byDshId(String(id))?.permission_preset ?? undefined;
+      const session = preparation.session;
+      const spawnPermission = (): { approvalMode: string; preset: string | undefined } =>
+        resolveSpawnPermission(session.snapshotEvents(), options.mode === "create" ? defaultPermissionPreset(loopCtx) : rowPreset(), envApprovalMode());
+      rpc = this.transport.create({
+        spawnArgs: () => ["--approval-mode", spawnPermission().approvalMode, ...(ompFile === undefined ? [] : ["--resume", ompFile])],
+        cwd: spawnCwd,
+      });
+      if (ompFile === undefined) rpc.onSpawned((client) => { void adoptSpawnedChild(id, data.header, client, spawnPermission().preset); });
+      const handle = await setupAndPublish(loopCtx, ownerCtx, id, options.agentOptions ?? {}, options.setup, session, rpc, options.mode === "create" ? "startup" : "resume", { enterSession: true, preparation, data, signal });
       return this.registerHeld(id, ompFile ?? "", handle, rpc);
     } catch (error) {
-      trace(`resume ${id} THREW: ${String(error)} | stack=${error instanceof Error ? error.stack?.slice(0, 400) : "n/a"}`);
-      await stored.close().catch(() => {});
+      preparation?.[Symbol.dispose]();
       rpc?.close();
+      await data.close().catch(() => {});
       throw error;
-    }
+    } finally { await unfollowOwner?.(); }
   }
   /**
    * Track a published RPC-backed agent, register its transport wrapper with the
@@ -623,7 +518,7 @@ async function setupAndPublish(
   session: Session,
   rpc: OmpAgentRpc,
   source: "startup" | "resume",
-  opts: { enterSession: boolean; preparation?: SessionPreparation; stored?: { handle: SessionHandle; written?: number } },
+  opts: { enterSession: boolean; preparation?: SessionPreparation; data: SessionData; signal?: AbortSignal },
 ): Promise<AgentHandle> {
   let detachSession: (() => void) | undefined;
   let detachAgent: (() => void) | undefined;
@@ -644,33 +539,24 @@ async function setupAndPublish(
     // ahead of turn/start, the native loop's step() ordering. A replayed or
     // resumed session seeds its own system/message from the transcript.
 
-    // Composition-only setup on the unpublished agent scope.
-    const commit = await setup?.(agent.ctx, agent);
-
-    // Publish: enter both session and agent, announce in order, then signal
-    // session-start. The commit runs immediately before publication.
-    commit?.commit();
-
-    // dsh-shape-session-log (producer role): flush events appended BEFORE
-    // publication that never emit through `session/event` (constructor seeds
-    // and the restore path's `session/end-seed`). Without this the jsonl
-    // writer would see a gap (expected N, got N+1) and halt the drain.
-    // Mirrors agent-loop's `appendUnstoredSuffix`.
-    if (opts.stored !== undefined) {
-      const written = opts.stored.written ?? 0;
-      const suffix = session.snapshotEvents(SessionLogOffset(written));
-      if (suffix.length > 0) await opts.stored.handle.append(suffix);
-      opts.stored.written = written + suffix.length;
-    }
+    await opts.data.flush();
+    opts.signal?.throwIfAborted();
 
     if (opts.enterSession) {
       detachSession = agent.ctx.sessions.enter(session);
       agent.ctx.sessions.announce(session);
     }
+    opts.signal?.throwIfAborted();
+    // Setup may append events only after session/created opens the write gate.
+    const commit = await raceAbort(setup?.(agent.ctx, agent), opts.signal!);
+    opts.signal?.throwIfAborted();
+    commit?.commit();
+    opts.signal?.throwIfAborted();
     detachAgent = loopCtx.agents.enter(agent);
     // 0.1.6: announce(agent, source) is required, async, and emits agent/created
     // itself — the manual agent/session-start emission is gone upstream.
-    await loopCtx.agents.announce(agent, source);
+    await loopCtx.agents.announce(agent, source, opts.signal);
+    opts.signal?.throwIfAborted();
 
     let disposed = false;
     let unfollowOwner: (() => void) | undefined;
@@ -679,10 +565,13 @@ async function setupAndPublish(
       disposed = true;
       trace(`dispose() called for agent ${id} (source=${source}) stack=${new Error().stack?.split("\n").slice(1, 4).join(" <- ")}`);
       unfollowOwner?.();
-      await agent?.dispose();
-      await opts.stored?.handle.close().catch(() => {});
-      detachAgent?.();
-      detachSession?.();
+      try {
+        await agent?.dispose();
+      } finally {
+        await opts.data.close().catch(() => {});
+        detachAgent?.();
+        detachSession?.();
+      }
     };
     idleExit = () => void dispose();
 
@@ -697,9 +586,9 @@ async function setupAndPublish(
     // the announcements (e.g. a persistence listener rejecting the session)
     // must not leave a live-but-dead entry the API resolver would serve.
     trace(`setupAndPublish ${id} FAILED: ${String(error)}`);
+    await agent?.dispose().catch(() => {});
     detachAgent?.();
     detachSession?.();
-    void agent?.dispose().catch(() => {});
     rpc.close();
     throw error;
   } finally {

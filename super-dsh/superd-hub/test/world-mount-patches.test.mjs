@@ -86,5 +86,6 @@ test('wave-2: the client lane is stripped (native-ui-only completion)', () => {
   for (const keep of ['agent', 'agent-default-model', 'settings', 'agent-preset-registry']) {
     assert.equal(disabled.has(keep), false, keep + ' must stay enabled')
   }
-  assert.equal(WORLD_WAVE2_DISABLED_ROWS.length, 45, 'wave-2 = 44 dsh-client-* rows + cordis-client-runner (modules parked, connection and file-upload kept)')
+  assert.equal(disabled.has('ui-settings-general'), false, 'native Host acknowledgement remains configurable')
+  assert.equal(WORLD_WAVE2_DISABLED_ROWS.length, 44, 'wave-2 keeps the Host acknowledgement row')
 })

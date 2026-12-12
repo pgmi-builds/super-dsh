@@ -19,6 +19,7 @@ const OUT_FILE = 'index.js'
 // selector uses the native Menu from it.
 const CLIENT_EXTERNALS = [
   'react',
+  'react/jsx-runtime',
   'react-dom',
   'react-dom/client',
   '@deepseek-ai/cordis',

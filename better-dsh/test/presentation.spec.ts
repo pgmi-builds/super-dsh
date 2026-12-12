@@ -6,7 +6,7 @@ import { toolCallId } from '../src/tool-call-id.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { readFileSync } from 'node:fs'
 import { FakeCellRuntime, fakeRuntime, registerFakeDelegationTools, runCell, setupPresentation } from './helpers.ts'
-import { ESCALATION_GUIDANCE_ORDER, MASKED_TOOL_NAMES, resolveMaxParallelSubCalls } from '../src/index.ts'
+import { ESCALATION_GUIDANCE_ORDER, resolveMaxParallelSubCalls } from '../src/index.ts'
 
 /** Register a trivial echo tool; returns the calls it received. */
 function registerEcho(ctx: Context, name = 'echo'): unknown[] {
@@ -39,12 +39,12 @@ async function modelDirect(ctx: Context, name: string, agent: Agent, arguments_:
   })
 }
 
-describe('assembly — the DASHR row collapses its scope, and only its scope', () => {
-  it('a preset-scope mount leaves eval the only contributed tool and ships NO DASHR prompt sections', async () => {
+describe('assembly — the DASHR row contributes to its own scope', () => {
+  it('a preset-scope mount contributes eval and completion without DASHR prompt sections', async () => {
     const { ctx, agent } = await setupPresentation(fakeRuntime)
     registerEcho(ctx)
     const assembly = await ctx.systemPrompt.assemble({ scope: agent.agent })
-    expect(assembly.tools.map(tool => tool.name)).toEqual(['agent', 'agent_message', 'agent_workflow', 'echo', 'eval', 'llm_completion'])
+    expect(assembly.tools.map(tool => tool.name)).toEqual(['echo', 'eval', 'llm_completion'])
     // The wire tools array is the only tool catalog; the eval description is
     // the only REPL guidance. No DASHR-rendered prompt section exists at all.
     expect(assembly.sections.some(section => section.name.startsWith('dashr:'))).toBe(false)
@@ -52,7 +52,7 @@ describe('assembly — the DASHR row collapses its scope, and only its scope', (
     expect(String(evalTool?.description)).toContain('## Calling tools from a cell')
   })
 
-  it('carries ALL REPL guidance in the eval description (cell paradigm, decision rule, alias note)', async () => {
+  it('carries ALL REPL guidance in the eval description (cell paradigm and decision rule)', async () => {
     const { ctx, agent } = await setupPresentation(fakeRuntime)
     registerEcho(ctx)
     const assembly = await ctx.systemPrompt.assemble({ scope: agent.agent })
@@ -66,8 +66,6 @@ describe('assembly — the DASHR row collapses its scope, and only its scope', (
     expect(text).not.toContain('await tools.')
     // The renamed-file glob and the bridge tools get flat guidance.
     expect(text).toContain('tool.glob')
-    // The masked report uplink is never taught: agent_message('parent', ...)
-    // is the single child->parent channel, and a root has no parent.
     expect(text).not.toContain('await report(')
     expect(text).not.toContain('report tool')
     // No prompt section re-teaches any of it (single source).
@@ -84,8 +82,8 @@ describe('assembly — the DASHR row collapses its scope, and only its scope', (
     expect(neighbor.sections.some(section => section.name === 'dashr:tool-catalog')).toBe(false)
     // And the joining agent's own view of the registry still names every
     // tool — the collapse lives in the assembly, not in dispatch visibility.
-    expect(ctx.tools.schemas(other.agent).map(tool => tool.name)).toEqual(['echo'])
-    expect(ctx.tools.schemas(agent.agent).map(tool => tool.name).sort()).toEqual(['agent', 'agent_message', 'agent_workflow', 'echo', 'eval', 'llm_completion'])
+    expect(ctx.tools.getAll(other.agent).map(tool => tool.name)).toEqual(['echo'])
+    expect(ctx.tools.getAll(agent.agent).map(tool => tool.name).sort()).toEqual(['echo', 'eval', 'llm_completion'])
   })
 
   it('a global assembly (no scope) is untouched by the preset-scope row', async () => {
@@ -116,7 +114,7 @@ describe('assembly — the DASHR row collapses its scope, and only its scope', (
     expect(after).not.toContain('secret')
   })
 
-  it('the eval description enumerates no per-tool signatures — no double filter (masking is session-start restrict, covered by surface.spec)', async () => {
+  it('the eval description enumerates no per-tool signatures', async () => {
     const { ctx, agent } = await setupPresentation(fakeRuntime)
     registerEcho(ctx)
     registerFakeDelegationTools(ctx)
@@ -134,7 +132,7 @@ describe('assembly — the DASHR row collapses its scope, and only its scope', (
       expect(description).not.toContain(`tool.${name}(`)
     }
     // The registry itself is untouched: every registered name is still there.
-    const registered = ctx.tools.schemas(agent.agent).map(schema => schema.name)
+    const registered = ctx.tools.getAll(agent.agent).map(schema => schema.name)
     expect(registered.filter(name => ['subagent', 'subagent_fork', 'send_message', 'list_agents', 'interrupt_agent', 'workflow', 'ralph', 'report'].includes(name)).sort())
       .toEqual(['interrupt_agent', 'list_agents', 'ralph', 'report', 'send_message', 'subagent', 'subagent_fork', 'workflow'])
   })
@@ -187,7 +185,7 @@ describe('config', () => {
     registerEcho(ctx)
     const neighbor = await ctx.systemPrompt.assemble({ scope: other.agent })
     expect(neighbor.tools.map(tool => tool.name)).toEqual(['echo'])
-    expect(ctx.tools.schemas(undefined).map(tool => tool.name)).toEqual(['echo'])
+    expect(ctx.tools.getAll(undefined).map(tool => tool.name)).toEqual(['echo'])
   })
 })
 
@@ -214,13 +212,13 @@ describe('v0.2.1b — model-surface contracts (eval description, mask list, esca
     expect(assembly.sections.some(section => section.name === 'dashr:control-prompt')).toBe(false)
   })
 
-  it('eval description states the non-flat exception and the subagent alias', async () => {
+  it('eval description states the non-flat exception without a delegation alias', async () => {
     const { ctx, agent } = await setupPresentation(fakeRuntime)
     const assembly = await ctx.systemPrompt.assemble({ scope: agent.agent })
     const evalTool = assembly.tools.find(tool => tool.name === 'eval')
     const text = String(evalTool?.description)
     expect(text).toContain('not plain identifiers')
-    expect(text).toContain('`subagent` is its native alias')
+    expect(text).not.toContain('`subagent` is its native alias')
   })
 
   it('non-flat wording names non-identifier characters, not __ infixes', async () => {
@@ -260,15 +258,6 @@ describe('v0.2.1b — model-surface contracts (eval description, mask list, esca
     const allowed = new Set([...Object.values(wireParams).flat(), 'cell', 'description', 'timeout', 'reset'])
     for (const match of description.matchAll(/"([A-Za-z_][A-Za-z0-9_]*)":/g)) {
       expect(allowed.has(match[1]!)).toBe(true)
-    }
-  })
-
-  it('mask list keeps the seven masked names and excludes subagent (alias) and skill (2026-09-12 unmask)', () => {
-    const masked = [...MASKED_TOOL_NAMES]
-    expect(masked).not.toContain('subagent')
-    expect(masked).not.toContain('skill')
-    for (const name of ['send_message', 'report', 'list_agents', 'subagent_fork', 'interrupt_agent', 'workflow', 'ralph']) {
-      expect(masked).toContain(name)
     }
   })
 

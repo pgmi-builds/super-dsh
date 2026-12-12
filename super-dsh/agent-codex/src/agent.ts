@@ -58,7 +58,8 @@ import type {
   SessionSeq,
   UserMessage,
 } from "@deepseek-ai/dsh-session";
-import { canonicalHeader, headerEquals, type EpochHeader } from "@deepseek-ai/dsh-session";
+import type { EpochHeader } from "@deepseek-ai/dsh-session";
+import { canonicalHeader, headerEquals } from "@deepseek-ai/dsh-session-store";
 import type { AssistantMessage, AssistantStreamRecord, ContentBlock, StreamChunk, TokenUsage } from "@deepseek-ai/dsh-llm";
 import { LlmAttemptId, ToolCallId, QUOTA_EXCEEDED_CODE, createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { createScope, type Scope } from "@deepseek-ai/dsh-scope";
@@ -352,7 +353,7 @@ export interface CodexAgentRuntimeInfo {
    * not know, which the agent reads as "let the native config.toml decide" —
    * the honest meaning of a session pinned to the retired single `codex` route.
    */
-  launchFor(providerId: string): CodexLaunch | undefined;
+  launchFor(providerId: string, signal?: AbortSignal): CodexLaunch | undefined | Promise<CodexLaunch | undefined>;
   /**
    * The context window one provider advertises for one model, when it knows.
    * It lands in `request/context` so the UI's context meter is honest about a
@@ -457,6 +458,7 @@ export class CodexAgent implements Agent {
   readonly #onIdleExit: (() => void) | undefined;
   #idleExitTimer: NodeJS.Timeout | undefined = undefined;
   #disposed = false;
+  readonly #disposeAbort = new AbortController();
   /** One-shot guard for the first-turn session-identity commit (#bootstrapSessionIdentity). */
   #sessionIdentityCommitted = false;
   /** Adapter-owned runtime facts (system prompt / route metadata), when supplied. */
@@ -610,6 +612,7 @@ export class CodexAgent implements Agent {
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#disposeAbort.abort(new Error("Codex agent disposed"));
     clearTimeout(this.#idleExitTimer);
     this.#idleExitTimer = undefined;
     this.#client.close();
@@ -863,7 +866,7 @@ export class CodexAgent implements Agent {
    * native config then decides, which is also a legacy `codex` selection's fate).
    */
   async #applyRoute(route: { provider: string; model: string; reasoningEffort?: string } | undefined): Promise<void> {
-    const launch = route === undefined ? undefined : this.#runtimeInfo?.launchFor(route.provider);
+    const launch = route === undefined ? undefined : await this.#runtimeInfo?.launchFor(route.provider, this.#disposeAbort.signal);
     // An unknown provider id (a session pinned before the multi-provider rework)
     // maps to "no injection": the user's own config.toml is the honest answer.
     const launchSpec = launch ?? NATIVE_LAUNCH;

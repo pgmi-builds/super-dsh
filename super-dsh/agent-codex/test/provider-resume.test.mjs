@@ -97,12 +97,15 @@ test("resume fails closed when the recorded thread never materialized", async ()
   const home = mkdtempSync(join(tmpdir(), "superd-codex-provider-"));
   upsertSession(home, "session-blank", { threadId: null, cwd: home, createdAt: Date.now(), preset: null });
   const ctx = providerContext(home, {persistence:false});
-  ctx.provide("sessionPersistence", { open: async () => ({ read: async () => ({events:[{type:"user/message",data:{}}]}), close: async()=>{} }) });
+  let closed = 0;
+  ctx.provide("sessionPersistence", {});
+  ctx.provide("sessionData", { open: async () => ({ header: { id: "session-blank" }, readEvents: async () => [{type:"user/message",data:{}}], close: async () => { closed++; } }) });
   const provider = new CodexProvider(ctx);
   await assert.rejects(
     () => provider.resume(ctx, { resumeSessionId: "session-blank" }),
     (error) => error.code === "NATIVE_THREAD_NEVER_STARTED" && /its Codex thread was never started/.test(error.message),
   );
+  assert.equal(closed, 1);
 });
 
 test("resume pre-validates the rollout at RESUME time and fails with ROLLOUT_MISSING before spawning", async () => {
@@ -253,7 +256,11 @@ test("followThreadId ignores repeats (idempotent upserts)", () => {
  const home=mkdtempSync(join(tmpdir(),"blank-adopt-"));
  upsertSession(home,"session-draft",{threadId: null,cwd:home,createdAt:Date.now(),preset:null});
  const ctx=providerContext(home,{persistence:false});
- ctx.provide("sessionPersistence",{open:async (_id,access)=>{if(access==="write")throw new Error("blank write adoption reached");return {read:async()=>({events:[{type:"model/selection",data:{provider:"p",model:"m"}}]}),close:async()=>{}};}});
+ ctx.provide("sessionPersistence",{});
+ let closed=0;
+ ctx.provide("sessionData",{open:async (_id,options)=>{assert.equal(options.mode,"write");return {header:{id:"session-draft"},readEvents:async()=>[{type:"model/selection",data:{provider:"p",model:"m"}}],close:async()=>{closed++;}};}});
+ ctx.provide("sessions",{prepare:()=>{throw new Error("blank write adoption reached");}});
  const provider=new CodexProvider(ctx);
  await assert.rejects(provider.resume(ctx,{resumeSessionId:"session-draft"}),/blank write adoption reached/);
+ assert.equal(closed,1);
  });

@@ -79,6 +79,30 @@ case "$DSH_HOME_DIR" in
   "$REPO/.tests"*) ;;
   *) echo "refusing: DSH home $DSH_HOME_DIR is outside $REPO/.tests (repo red line)" >&2; exit 1 ;;
 esac
+# Optional foreign runtime isolation. The original behavior remains unchanged
+# without this explicit absolute test-tree home. Never run Hermes in this lane:
+# it deliberately strips HERMES_HOME and its native policy is separately tested.
+FOREIGN_COMMAND=()
+FOREIGN_SYSTEMD_ARGS=()
+FOREIGN_NODE_ARGS=()
+if [ -n "${SUPERD_TEST_FOREIGN_HOME:-}" ]; then
+  # shellcheck source=foreign-home.sh
+  . "$LINE/test/foreign-home.sh"
+  foreign_home_prepare "$REPO" "$SUPERD_TEST_FOREIGN_HOME" || exit 1
+  isolated_dsh_home="$(realpath -m -- "$DSH_HOME_DIR")"
+  case "$isolated_dsh_home" in "$REPO/.tests"/*) DSH_HOME_DIR="$isolated_dsh_home" ;; *) echo 'refusing DSH home outside real test tree' >&2; exit 1 ;; esac
+  # Prepare this file explicitly; do not copy an unchecked source in isolation.
+  [ -f "$DSH_HOME_DIR/.env" ] && [ ! -L "$DSH_HOME_DIR/.env" ] || { echo 'refusing: prepare a regular isolated test home .env first' >&2; exit 1; }
+  "$NODE_BIN" "$LINE/test/foreign-env-check.mjs" "$REPO/.env" "$DSH_HOME_DIR/.env" || exit 1
+  FOREIGN_ENV+=("DSH_HOME=$DSH_HOME_DIR" "SUPERD_DSH_ANCHOR=$ANCHOR" "SUPERD_KEEP=1" "SUPERD_TRACE=${SUPERD_TRACE:-0}" "PATH=$NODE_DIR:${SUPERD_TEST_BIN_DIR:+${SUPERD_TEST_BIN_DIR}:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin")
+  if [ -n "${SUPERD_TEST_HTTP_PROXY:-}" ]; then
+    FOREIGN_ENV+=("HTTP_PROXY=$SUPERD_TEST_HTTP_PROXY" "HTTPS_PROXY=$SUPERD_TEST_HTTP_PROXY" "ALL_PROXY=$SUPERD_TEST_HTTP_PROXY" 'NO_PROXY=localhost,127.0.0.1,::1')
+  fi
+  FOREIGN_COMMAND=(/usr/bin/env -i "${FOREIGN_ENV[@]}")
+  FOREIGN_SYSTEMD_ARGS=(--expand-environment=no)
+  # Node loads only the validated test keys without exposing values in argv.
+  FOREIGN_NODE_ARGS=("--env-file=$DSH_HOME_DIR/.env")
+fi
 # The native installer must use the same guarded test home as the web unit.
 # Setting DSH_HOME only on systemd-run leaves `dsh plugin add` at its default home.
 export DSH_HOME="$DSH_HOME_DIR"
@@ -140,23 +164,7 @@ if ss -tln | grep -q ":${PORT} "; then
   echo "  pick another port: SUPERD_PORT=<free> bash super-dsh/test/start-4999.sh" >&2
   exit 1
 fi
-DEV_WEBMCP="$REPO/dev-webmcp"
-
 # ---- 2. preserved profile consuming the tarball (consumer manifest shape) ----
-# Plus the dev-only WebMCP injection bundle (dev-webmcp/): built from
-# this checkout each boot and installed as an additional `file:` dep, so ANY browser
-# on the line URL gets the page-mcp tools server-side with zero manual steps.
-# It is NOT part of the pack (absent from the pack files whitelist and pack.mjs)
-# and must never reach a published artifact or a prod profile.
-if [ ! -d "$DEV_WEBMCP/node_modules" ]; then
-  (cd "$DEV_WEBMCP" && npm install --cache "$REPO/.npm-cache" --no-audit --no-fund --silent)
-fi
-"$NODE_BIN" "$DEV_WEBMCP/scripts/sync-host-peers.mjs" "$ANCHOR"
-if [ "${SUPERD_TEST_DEV_WEBMCP_PREBUILT:-0}" = "1" ]; then
-  [ -f "$DEV_WEBMCP/dist/index.js" ] || { echo "prebuilt dev WebMCP bundle missing" >&2; exit 1; }
-else
-  (cd "$DEV_WEBMCP" && npm run build --silent)
-fi
 PROFILE_DIR="$DSH_HOME_DIR/profiles/$PROFILE"
 # Stop/restart only this rig's read-only registry endpoint after pair validation.
 REGISTRY_UNIT="superd-${PORT}-pair-registry"
@@ -177,12 +185,12 @@ for _ in $(seq 1 30); do
 done
 curl --noproxy '*' --fail --silent "$REGISTRY_URL$CONSUMER" > /dev/null || exit 1
 mkdir -p "$PROFILE_DIR"
-"$NODE_BIN" --input-type=module - "$PROFILE_DIR/package.json" "$CONSUMER" "$TARBALL" "$DEV_WEBMCP" <<'JS'
+"$NODE_BIN" --input-type=module - "$PROFILE_DIR/package.json" "$CONSUMER" "$TARBALL" <<'JS'
 import { writeFileSync, readFileSync, existsSync } from 'node:fs'
-const [file, consumer, tarball, webmcp] = process.argv.slice(2)
+const [file, consumer, tarball] = process.argv.slice(2)
 const previous = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
-const bundles = [...new Set([...(previous.dsh?.profile?.bundles ?? []), '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', consumer, '@pgmi-builds/better-dsh-dev-webmcp'])]
-const dependencies = { ...previous.dependencies, [consumer]: 'file:' + tarball, '@pgmi-builds/better-dsh-dev-webmcp': 'file:' + webmcp }
+const bundles = [...new Set([...(previous.dsh?.profile?.bundles ?? []), '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', consumer])]
+const dependencies = { ...previous.dependencies, [consumer]: 'file:' + tarball }
 writeFileSync(file, JSON.stringify({ ...previous, name: consumer + '-test-profile', private: true,
   dsh: { ...previous.dsh, profile: { ...previous.dsh?.profile, bundles } }, dependencies }, null, 2) + '\n')
 JS
@@ -277,7 +285,7 @@ EOF
 fi
 echo "--- install via dsh plugin add (the same path a real consumer takes;"
 echo "    2026-11-15 user ruling: the host owns its installer — no hand-rolled pnpm)"
-"$NODE_BIN" "$CLI" plugin --profile "$PROFILE" add "file:$TARBALL" "file:$DEV_WEBMCP"
+"$NODE_BIN" "$CLI" plugin --profile "$PROFILE" add "file:$TARBALL"
 
 # ---- 3. boot via the repo build's dsh CLI (no custom boot code) ----
 # ---- test preparation (2026-10-10 test-only isolation; docs/07 §7) ----
@@ -322,12 +330,12 @@ for _seed_key in DEEPSEEK_API_KEY ZAI_PLAN_API_KEY; do
   if [ -n "$_seed_val" ]; then SEED_ENV+=("${_seed_key}=${_seed_val}"); fi
 done
 env ${SEED_ENV[@]+"${SEED_ENV[@]}"} \
-  "$NODE_BIN" "$LINE/test/seed-claude-providers.mjs" "$DSH_HOME_DIR/agents/claude" || true
+  "$NODE_BIN" "$LINE/test/seed-claude-providers.mjs" "$DSH_HOME_DIR/agents/claude" "$PROFILE_DIR" || true
 
 # Codex's third-party acceptance route uses the adapter store, without writing
 # native config/auth or passing provider-key env to the systemd business unit.
 env ${SEED_ENV[@]+"${SEED_ENV[@]}"} \
-  "$NODE_BIN" "$LINE/test/seed-codex-providers.mjs" "$DSH_HOME_DIR/agents/codex" || true
+  "$NODE_BIN" "$LINE/test/seed-codex-providers.mjs" "$DSH_HOME_DIR/agents/codex" "$PROFILE_DIR" || true
 
 fi
 
@@ -347,7 +355,10 @@ HOST_FLAGS="$(SUPERD_TEST_WAN_HOST="${SUPERD_TEST_WAN_HOST:-}" \
   SUPERD_TEST_TRUSTED_HOSTS="${SUPERD_TEST_TRUSTED_HOSTS:-}" \
   "$NODE_BIN" "$LINE/test/native-web-args.mjs" "$PORT" "$LAN_IP" "$BIND")"
 mapfile -t HOST_ARGS <<< "$HOST_FLAGS"
-systemd-run --user --unit="$UNIT" "${PROXY_ARGS[@]}" \
+if [ -n "${SUPERD_TEST_FOREIGN_HOME:-}" ]; then
+  "$NODE_BIN" "$LINE/test/foreign-env-check.mjs" "$REPO/.env" "$DSH_HOME_DIR/.env" || exit 1
+fi
+systemd-run --user --unit="$UNIT" "${FOREIGN_SYSTEMD_ARGS[@]}" "${PROXY_ARGS[@]}" \
   --property=WorkingDirectory="$REPO" \
   --property=Environment="DSH_HOME=$DSH_HOME_DIR" \
   --property=Environment="SUPERD_DSH_ANCHOR=$ANCHOR" \
@@ -357,7 +368,7 @@ systemd-run --user --unit="$UNIT" "${PROXY_ARGS[@]}" \
   --property=Environment="PATH=$NODE_DIR:${SUPERD_TEST_BIN_DIR:+${SUPERD_TEST_BIN_DIR}:}$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
   --property=StandardOutput=append:"$LOG" \
   --property=StandardError=append:"$LOG" \
-  "$NODE_BIN" "$CLI" \
+  "${FOREIGN_COMMAND[@]}" "$NODE_BIN" "${FOREIGN_NODE_ARGS[@]}" "$CLI" \
     --profile "$PROFILE" --no-open --port "$PORT" "${HOST_ARGS[@]}"
 
 ok=""

@@ -33,6 +33,7 @@ const OUT_FILE = 'index.js'
 // bundle must share that module instance rather than inline its own copy.
 const CLIENT_EXTERNALS = [
   'react',
+  'react/jsx-runtime',
   'react-dom',
   'react-dom/client',
   '@deepseek-ai/cordis',

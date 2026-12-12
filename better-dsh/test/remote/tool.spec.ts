@@ -200,6 +200,7 @@ describe('createRemoteTransferTool', () => {
     for (const field of ['target', 'cmd', 'ssh', 'spawn', 'run_in_background', 'timeout']) expect(properties[field]).toBeUndefined()
     const description = tool.description
     expect(description).toContain('Every call declares its mode')
+    expect(description).toContain('native CLI routes accept verify:false as a no-op, but reject verify:true')
     expect(description).not.toContain('PTY IS A STATEFUL ONESHOT')
   })
   it('mode is required and every unknown parameter is rejected', async () => {
@@ -210,6 +211,7 @@ describe('createRemoteTransferTool', () => {
     await expect(tool.execute!({ mode: 'copy', src: '/a' } as never, exec)).rejects.toThrow(/requires src and dst/)
     await expect(tool.execute!({ mode: 'copy', src: '/a', dst: '/b', cmd: 'true' } as never, exec)).rejects.toThrow(/unknown parameter "cmd"/)
     await expect(tool.execute!({ mode: 'rsync', src: '/a', dst: '/b', verify: true } as never, exec)).rejects.toThrow(/rsync cannot be combined/)
+    await expect(tool.execute!({ mode: 'rsync', src: '/a', dst: '/b', verify: false } as never, exec)).rejects.toThrow(/rsync cannot be combined/)
     await expect(tool.execute!({ mode: 'rsync', src: '/a', dst: '/b', pullArgv: ['-a'], pushArgv: ['-b'] } as never, exec)).rejects.toThrow(/copy-only/)
   })
 })

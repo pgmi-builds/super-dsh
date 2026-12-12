@@ -20,7 +20,7 @@
 // `env` is the SDK's REPLACE-semantics map, so it holds additions only; the
 // caller composes `{ ...process.env, ...launch.env }` before constructing Codex.
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
@@ -98,6 +98,12 @@ test("an apiKey entry with an empty value defers to the runtime's own auth.json"
 
 test("the model catalog is written to the WORLD home and injected as an absolute path", () => {
   const { worldHome, codexHome } = homes();
+  writeFileSync(join(codexHome, "models_cache.json"), JSON.stringify({ models: [{
+    slug: "native", display_name: "Native", base_instructions: "instructions",
+    supported_reasoning_levels: [], shell_type: "default", visibility: "list", supported_in_api: true,
+    priority: 1, support_verbosity: false, truncation_policy: { mode: "tokens", limit: 1000 },
+    experimental_supported_tools: [],
+  }] }));
   const launch = providerSdkLaunch(worldHome, codexHome, ENV_PROVIDER);
   const injected = launch.config.model_catalog_json;
   assert.equal(typeof injected, "string", "a provider with models must inject a catalog");

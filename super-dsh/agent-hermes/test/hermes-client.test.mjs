@@ -1,8 +1,8 @@
 // Task 3 TDD (RED first): HermesGatewayClient — the reusable gateway client seam.
 //
-// All child-process behavior is faked through the GatewayProcessFactory seam
-// (mirroring agent-codex's setCodexFactory injection): no real python child is
-// ever spawned here. Frame shapes come from the Task 1 live capture
+// Most child-process behavior is faked through the GatewayProcessFactory seam;
+// the broken-pipe test uses a real Node child. No python gateway is spawned.
+// Frame shapes come from the Task 1 live capture
 // (test/fixtures/gateway-events.sample.json, schema agent-hermes/spike-events@1)
 // and the gateway source pins:
 //   - event envelope  {jsonrpc,method:"event",params:{type,session_id?,payload?}}
@@ -21,6 +21,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
+import { execFileSync } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
 import { existsSync, readFileSync } from "node:fs";
 import {
@@ -35,6 +36,47 @@ const FIXTURE = JSON.parse(
 );
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("real closed stdin rejects a pending request and close never crashes", () => {
+  const moduleUrl = new URL("../dist/hermes-client.js", import.meta.url).href;
+  for (const mode of ["request", "close"]) {
+    const runner = `
+      import { spawn } from 'node:child_process';
+      import { HermesGatewayClient, setGatewayFactory } from ${JSON.stringify(moduleUrl)};
+      const script = ${JSON.stringify(`
+        const fs = require('node:fs');
+        const rl = require('node:readline').createInterface({input:process.stdin});
+        console.log(JSON.stringify({jsonrpc:'2.0',method:'event',params:{type:'gateway.ready'}}));
+        rl.once('line', line => {
+          const frame=JSON.parse(line);
+          console.log(JSON.stringify({jsonrpc:'2.0',id:frame.id,result:{session_id:'live'}}));
+          fs.closeSync(0); console.log('PIPE_CLOSED'); setTimeout(()=>process.exit(0),2000);
+        });
+      `)};
+      let notify; const closed = new Promise(resolve => { notify=resolve; });
+      setGatewayFactory(() => {
+        const child = spawn(process.execPath, ['-e',script], {stdio:['pipe','pipe','pipe']});
+        child.stdout.on('data', data => { if (data.toString().includes('PIPE_CLOSED')) notify(); });
+        return child;
+      });
+      const client = HermesGatewayClient.spawn({requestTimeoutMs:500});
+      await client.createSession({cwd:process.cwd()}); await closed;
+      let failures=0; client.onFailure(() => failures++);
+      if (${JSON.stringify(mode)} === 'close') {
+        client.close(); await new Promise(resolve=>setTimeout(resolve,100));
+      } else {
+        const results=await Promise.allSettled([client.modelOptions(),client.modelOptions()]);
+        if (!results.every(r => r.status==='rejected' && /EPIPE|broken pipe/i.test(r.reason.message))) throw new Error('pending requests not rejected with EPIPE');
+        if (client.usable || !client.failure || !/EPIPE|broken pipe/i.test(client.failure.message)) throw new Error('failure not retained');
+        if (failures!==1) throw new Error('failure listener count: '+failures);
+        client.close();
+      }
+      console.log('PASS');
+    `;
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", runner], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"] });
+    assert.match(output, /PASS/, mode);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Fake child process (duck-typed GatewayProcessLike)
@@ -154,6 +196,19 @@ async function withSession(spawnOpts = {}) {
   const session = await createP;
   return { client, child: lastChild, session };
 }
+
+test("synchronous stdin write errors reject pending RPC and retain original failure", async () => {
+  installFake();
+  try {
+    const client = await startReady();
+    const error = new Error("synthetic write failure");
+    lastChild.stdin.write = () => { throw error; };
+    await assert.rejects(client.modelOptions(), actual => actual === error);
+    assert.equal(client.failure, error);
+    assert.equal(client.usable, false);
+    client.close();
+  } finally { restoreFactory(); factoryCalls = []; }
+});
 
 /** Replay every EVENT frame of the fixture turn (index order) into the child. */
 async function replayFixtureTurn(child, sid = "s1") {

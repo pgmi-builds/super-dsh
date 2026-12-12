@@ -2,11 +2,13 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import { installFailover } from '../../src/failover/index.ts'
 import type { FailoverConfig } from '../../src/failover/config.ts'
 export { MockAdapter, textResponse, toolCallResponse } from '../../../upstream/deepseek-harness/packages/core/agent-loop/tests/mock-adapter.ts'
@@ -17,10 +19,10 @@ export const failure = (code = 'AUTH') => [{ type: 'finish' as const, reason: { 
 export async function failoverHarness(config: FailoverConfig = { fallback1: 'fallback/one', fallback2: '' }, beforeInstall?: (ctx: Context) => void) {
   const ctx = new Context()
   const rows = [
-    await ctx.plugin(LlmRuntime), await ctx.plugin(SessionStore),
+    await ctx.plugin(LlmRuntime), await ctx.plugin(PersistedSessionDataService), await ctx.plugin(SessionStore),
     await ctx.plugin(SessionProjectionRegistry), await ctx.plugin(SystemPrompt, {}),
     await ctx.plugin(ToolRuntime), await ctx.plugin(NativeToolExecutor),
-    await ctx.plugin(AgentRegistry), await ctx.plugin(AgentLoop, { agents: [] }),
+    await ctx.plugin(AgentRegistry), await ctx.plugin(AgentLoop, {}),
   ]
   let host!: Context
   let ready!: () => void

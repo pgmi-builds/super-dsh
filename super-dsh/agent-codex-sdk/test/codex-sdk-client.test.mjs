@@ -6,6 +6,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CodexSdkClient, codexClientRefCount, setCodexFactory } from "../dist/codex-sdk-client.js";
 import { resetProjectionState } from "../dist/codex-sdk-events.js";
+import { providerSdkLaunch } from "../dist/codex-sdk-launch.js";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const FAKE_HOME = "/superd-codex-client-test/.codex";
 // Native-home ruling (2026-09-17): the client never injects CODEX_HOME; tests
@@ -129,6 +133,28 @@ test("spawn: ready client with ambient env carried (no CODEX_HOME injection), re
   const c = await CodexSdkClient.spawn([]);
   assert.equal(fake.constructorCount, 2, "new shared instance after full release");
   c.close();
+});
+
+test("provider launch synthetic key overrides ambient env in the SDK child", async () => {
+  const fake = makeFakeCodex();
+  const home = mkdtempSync(join(tmpdir(), "codex-sdk-key-"));
+  const name = "SUPERD_CODEX_KEY_LOCAL";
+  const previous = process.env[name];
+  process.env[name] = "stale-ambient";
+  const client = await CodexSdkClient.spawn([], home, home);
+  try {
+    const launch = providerSdkLaunch(home, home, { id: "local", label: "local", baseUrl: "http://127.0.0.1:9/v1", protocol: "responses", auth: { kind: "apiKey", value: "test-only-secret" }, models: [] });
+    client.applyRoute(launch, "local", "model");
+    const done = nextAgentEnd(client);
+    await client.prompt("test");
+    await done;
+    assert.equal(fake.constructorOptions.env[name], "test-only-secret");
+    assert.equal(fake.constructorOptions.config.model_providers.local.env_key, name);
+    assert.equal(fake.constructorOptions.env.CODEX_HOME, FAKE_HOME);
+  } finally {
+    client.close();
+    if (previous === undefined) delete process.env[name]; else process.env[name] = previous;
+  }
 });
 
 test("prompt: listeners receive projected events in order, ending with agent_end", async () => {

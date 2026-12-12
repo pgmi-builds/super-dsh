@@ -3,7 +3,7 @@
  *
  * Orthogonality (2026-09-13): this wrapper knows NOTHING about hashline. It
  * serves exactly one branch — `path` starting with a `scheme://` prefix
- * (`skill://name`, `agent://id/transcript`, `dsh://docs`, `dvc://device`,
+ * (`skill://name`, `dsh://docs`, `dvc://device`,
  * `ctx://…`) — resolved end-to-end by the {@link UrlResolver}. Every other
  * path delegates verbatim to the terminal delegate: the read definition
  * captured before this wrapper registered (the hashline anchored read when
@@ -99,11 +99,11 @@ export function createSchemeReadTool(deps: SchemeReadDeps): ToolDefinition {
   return defineTool({
     name: 'read',
     description:
-      'Read a text file (each line returned as `HASH│content` with a 3-char hash anchor for later edit calls). File reads page with offset/limit. Also accepts resource URIs (skill://, agent://, dsh://, dvc://, ctx://, http(s)://).',
+      'Read a text file (each line returned as `HASH│content` with a 3-char hash anchor for later edit calls). File reads page with offset/limit. Also accepts resource URIs (skill://, dsh://, dvc://, ctx://, http(s)://).',
     parameters: {
       path: {
         type: 'string',
-        description: 'File path, or a resource URI (skill://, agent://, dsh://, dvc://, ctx://, http(s)://).',
+        description: 'File path, or a resource URI (skill://, dsh://, dvc://, ctx://, http(s)://).',
       },
       file_path: {
         type: 'string',

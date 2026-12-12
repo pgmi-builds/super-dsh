@@ -237,6 +237,32 @@ test("app-server wire: child exit fails every pending request and reports the ex
   }
 });
 
+test("closed child stdin rejects requests without an uncaught EPIPE", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-closed-stdin-"));
+  const command = join(dir, "codex");
+  writeFileSync(command, '#!/bin/sh\nexec 0<&-\nprintf \'{"method":"ready"}\\n\'\nsleep 5\n', { mode: 0o700 });
+  let ready;
+  const started = new Promise((resolve) => { ready = resolve; });
+  const diagnostics = [];
+  const transport = new CodexAppServerTransport({ command, args: [], requestTimeoutMs: 1000, onNotification: ({ method }) => { if (method === "ready") ready(); }, onStderr: (chunk) => diagnostics.push(chunk) });
+  try {
+    await transport.start();
+    await started;
+    const first = transport.request("initialize", {});
+    const second = transport.request("thread/start", {});
+    await Promise.all([
+      assert.rejects(first, /(?:EPIPE|write failed)/i),
+      assert.rejects(second, /(?:EPIPE|write failed)/i),
+    ]);
+    assert.equal(transport.pendingCount, 0);
+    await assert.rejects(transport.request("again", {}), /(?:EPIPE|write failed)/i);
+    assert.ok(diagnostics.some((line) => line.includes("write failed")));
+  } finally {
+    transport.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("app-server wire: close() is idempotent, kills the child, and rejects later requests", async () => {
   const { transport } = await makeTransport();
   await transport.request("initialize", {});

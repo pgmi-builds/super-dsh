@@ -1,15 +1,4 @@
-/**
- * `surface-and-devices` wave 1 — the wire-mask surface (design D1–D5):
- * session-start full capture → own-layer wrapper registration → registry
- * `restrict({deny})` → single-state REPL binding auto-map → the
- * captured-definition `send_message` downlink → the repositioned
- * bridge-instructions catalog section.
- *
- * The registry here is the REAL `ToolRuntime` over a hand-built layer chain
- * (global registrations + one agent's own layer + the session-start
- * restriction), so every assertion exercises the registry's actual
- * visibility semantics — the same chain production composes.
- */
+/** Native delegation visibility, wrapper capture, and REPL bindings. */
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -25,7 +14,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { FakeCellRuntime, fakeRuntime, runCell, setupNativeHost } from '../helpers.ts'
-import Presentation, { MASKED_TOOL_NAMES } from '../../src/index.ts'
+import Presentation from '../../src/index.ts'
 import { getCapturedTools } from '../../src/native-capture.ts'
 import UrlSchemes, { inject as urlSchemaInject } from '../../src/url-schemes/index.ts'
 import { isFlatBindableName } from '../../src/py-sdk.ts'
@@ -164,103 +153,15 @@ async function captureBindings(surface: Surface): Promise<Record<string, (args: 
   return functions
 }
 
-describe('wire mask — session-start restrict over the real layer chain', () => {
-  it('removes every registered masked name from schemas, lookup, by-name dispatch, and the catalog — and nothing else', async () => {
+describe('native delegation visibility and capture', () => {
+  it('keeps native delegation tools visible and callable after agent creation', async () => {
     const surface = await setupSurface()
-    const masked = [...MASKED_TOOL_NAMES]
-    for (const name of masked) registerGlobalFake(surface.ctx, name)
-    registerGlobalFake(surface.ctx, 'keep_me')
+    for (const name of ['send_message', 'report', 'list_agents', 'subagent_fork', 'interrupt_agent', 'workflow', 'ralph']) registerGlobalFake(surface.ctx, name)
     await surface.startSession()
-
-    const visible = surface.ctx.tools.schemas(surface.agent).map(schema => schema.name)
-    for (const name of masked) expect(visible, `${name} should be masked`).not.toContain(name)
-    expect(visible).toContain('keep_me')
-    // The URL wrappers registered on the agent's own layer join the surface.
-    expect(visible).toContain('read')
-
-    // Lookup and by-name dispatch agree (five-sided disappearance) — probed
-    // on a still-masked name (`skill` was unmasked 2026-09-12).
-    expect(surface.ctx.tools.get('send_message', surface.agent)).toBeUndefined()
-    const dispatched = await modelDirect(surface, 'send_message', { placeholder: 'x' })
-    expect(dispatched.isError).toBe(true)
-    expect(dispatched.error?.info?.code).toBe('UNKNOWN_TOOL')
-
-    // No DASHR-rendered catalog exists: the wire tools array and the eval
-    // description are the only surfaces. The eval description is a constant
-    // Markdown load — it names no per-tool signature, masked or visible.
-    const assembly = await surface.ctx.systemPrompt.assemble({ scope: surface.agent })
-    expect(assembly.sections.some(section => section.name === 'dashr:tool-catalog')).toBe(false)
-    const evalTool = assembly.tools.find(tool => tool.name === 'eval')
-    expect(evalTool).toBeDefined()
-    expect(String(evalTool?.description)).not.toContain('tool.keep_me(')
-    expect(String(evalTool?.description)).not.toContain('tool.subagent(')
-  })
-
-  it('skips masked names the host never registered (restrict may only name inherited tools)', async () => {
-    const surface = await setupSurface()
-    // `skill` is no longer masked (2026-09-12) and nothing here provides it —
-    // it stays absent for the ordinary not-registered reason.
-    registerGlobalFake(surface.ctx, 'keep_me')
-    // send_message & co. stay unregistered: the wiring must filter them out
-    // rather than let the batch restrict throw and drop the whole mask.
-    await surface.startSession()
-    const visible = surface.ctx.tools.schemas(surface.agent).map(schema => schema.name)
-    expect(visible).not.toContain('skill')
-    expect(visible).toContain('keep_me')
-  })
-
-  it('leaves own-layer registrations exempt (the child-scoped native report shape) and still masks the inherited names', async () => {
-    const surface = await setupSurface()
-    // `skill` is unmasked (2026-09-12): a global fake skill stays visible.
-    registerGlobalFake(surface.ctx, 'skill')
-    registerGlobalFake(surface.ctx, 'subagent')
-    // The production continuable-child shape: `report` is registered on the
-    // child's OWN layer before session-start — restriction-exempt by
-    // construction, so the mask must skip it, not throw.
-    surface.agentCtx.tools.register(defineTool({
-      name: 'report',
-      description: 'Fake own-layer report (surface spec).',
-      parameters: { output: { type: 'string', required: true } },
-      output: {
-        schema: { type: 'string' },
-        render: (_args, value) => [{ type: 'text', text: String(value) }],
-      },
-      execute: args => Promise.resolve(`reported:${String((args as { output: string }).output)}`),
-    }))
-    await surface.startSession()
-    const visible = surface.ctx.tools.schemas(surface.agent).map(schema => schema.name)
-    expect(visible).toContain('skill')
-    // v0.2.1b: `subagent` is deliberately NOT in the mask list (annotated as
-    // an alias of `agent` in the control prompt), so a global subagent stays
-    // visible; only the seven remaining masked names are restricted.
-    expect(visible).toContain('subagent')
-    expect(visible).toContain('report')
-    // The own-layer exemption held through capture too: the definition is in
-    // the pre-mask snapshot for the bridge to use.
-    expect(getCapturedTools(surface.agent)?.get('report')).toBeDefined()
-  })
-
-  it('masks only the started agent — a neighbor scope keeps the inherited names', async () => {
-    const surface = await setupSurface()
-    registerGlobalFake(surface.ctx, 'send_message')
-    await surface.startSession()
-    // The neighbor agent (no presentation row, never started) still sees
-    // the global tool: the restriction lives on the started agent's own
-    // layer, never on the registry or the global layer. (`skill` no longer
-    // discriminates — it was unmasked 2026-09-12 — so a still-masked name
-    // carries the assertion.)
-    expect(surface.ctx.tools.schemas(surface.neighbor).map(schema => schema.name)).toContain('send_message')
-    expect(surface.ctx.tools.schemas(surface.agent).map(schema => schema.name)).not.toContain('send_message')
-  })
-})
-
-describe('session-start capture — before wrappers, before the mask', () => {
-  it('holds the masked definitions while the registry hides them', async () => {
-    const surface = await setupSurface()
-    registerGlobalFake(surface.ctx, 'send_message')
-    await surface.startSession()
-    expect(surface.ctx.tools.get('send_message', surface.agent)).toBeUndefined()
-    expect(getCapturedTools(surface.agent)?.get('send_message')).toBeDefined()
+    const visible = surface.ctx.tools.getAll(surface.agent).map(tool => tool.name)
+    for (const name of ['send_message', 'report', 'list_agents', 'subagent_fork', 'interrupt_agent', 'workflow', 'ralph']) expect(visible).toContain(name)
+    for (const name of ['agent', 'agent_message', 'agent_workflow']) expect(visible).not.toContain(name)
+    expect((await modelDirect(surface, 'send_message', {})).isError).toBe(false)
   })
 
   it('captures the native write before the wrapper shadows it (capture-before-register held)', async () => {
@@ -286,8 +187,8 @@ describe('session-start capture — before wrappers, before the mask', () => {
   })
 })
 
-describe('REPL bindings — single-state auto-map over the post-mask projection', () => {
-  it('binds every flat visible tool, no masked name, and skips non-flat names', async () => {
+describe('REPL bindings — auto-map over the visible projection', () => {
+  it('binds every flat visible tool and skips non-flat names', async () => {
     const surface = await setupSurface()
     registerGlobalFake(surface.ctx, 'skill')
     registerGlobalFake(surface.ctx, 'subagent')
@@ -299,13 +200,8 @@ describe('REPL bindings — single-state auto-map over the post-mask projection'
     expect(names).toContain('plain_tool')
     // The own-layer URL wrappers are bound like any visible tool.
     expect(names).toContain('read')
-    // The three delegation bridges survive masking as flat visible tools.
-    expect(names).toContain('agent')
-    expect(names).toContain('agent_message')
-    expect(names).toContain('agent_workflow')
-    for (const masked of MASKED_TOOL_NAMES) {
-      expect(names, `${masked} must not be bound`).not.toContain(masked)
-    }
+    expect(names).toContain('subagent')
+    for (const name of ['agent', 'agent_message', 'agent_workflow']) expect(names).not.toContain(name)
     // Non-flat names (the MCP hyphen shape) cannot be members.
     expect(names).not.toContain('hyphen-tool')
   })
@@ -322,7 +218,7 @@ describe('REPL bindings — single-state auto-map over the post-mask projection'
 
 describe('py-sdk — the one binding-name policy (the renderers are gone; the wire catalog is the only catalog)', () => {
   it('accepts flat names: plain identifiers and __-infixed MCP names alike', () => {
-    for (const name of ['echo', 'read', 'agent_message', 'llm_completion', 'mcp__server__tool']) {
+    for (const name of ['echo', 'read', 'send_message', 'llm_completion', 'mcp__server__tool']) {
       expect(isFlatBindableName(name)).toBe(true)
     }
   })

@@ -4,7 +4,8 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { RemoteDriverOptions } from '../../src/remote/driver.ts'
@@ -14,7 +15,7 @@ import Remote from '../../src/remote/plugin.ts'
 export async function createRealRemoteHarness({ copies = 2, driverOptions = {} as RemoteDriverOptions, plugins = Array.from({ length: copies }, () => ({ ...Remote, apply: (ctx: Context, config: Parameters<typeof Remote.apply>[1]) => Remote.apply(ctx, { ...config, ...driverOptions }) })) } = {}) {
   const ctx = new Context()
   // 0.2.2: mount the real native executor beside the registry (as the shipped host does) — batch execute and prompt assembly select it.
-  const services = [await ctx.plugin(SystemPrompt, {}), await ctx.plugin(ToolRuntime, {}), await ctx.plugin(NativeToolExecutor), await ctx.plugin(SessionProjectionRegistry), await ctx.plugin(AgentRegistry)]
+  const services = [await ctx.plugin(PersistedSessionDataService), await ctx.plugin(SessionProjectionRegistry), await ctx.plugin(SystemPrompt, {}), await ctx.plugin(ToolRuntime, {}), await ctx.plugin(NativeToolExecutor), await ctx.plugin(AgentRegistry)]
   let host!: Context
   // 0.2.2: capture the host via an object plugin declaring its injects, and
   // gate createAgent on the plugin's ACTUAL activation — alpha.2 cordis
@@ -41,7 +42,7 @@ export async function createRealRemoteHarness({ copies = 2, driverOptions = {} a
       try { await host.agents.announce(agent, source); return agent }
       catch (error) { await disposers.get(agent)!(); throw error }
     },
-    visibleTools: (agent: Agent) => host.tools.schemas(agent),
+    visibleTools: (agent: Agent) => host.tools.getAll(agent),
     async invoke(agent: Agent, args: Record<string, unknown>, name: 'remote' | 'remote_transfer' = 'remote') {
       // 0.2.2: the staged pipeline directly (batch execute needs a mounted executor).
       const result = await executeToolFixture(agent.ctx, {

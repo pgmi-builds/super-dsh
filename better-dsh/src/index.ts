@@ -10,16 +10,8 @@
  * This package merges what were two sibling plugins into a single
  * composition row: `DashrRuntime` (the stateful kernel runtime — the
  * `ctx.replRuntime` implementation, mounted first, below) and the
- * agent-plane presentation
- * (blueprint §7.4) — the `eval` transport tool, the generated Tool
- * Catalog prompt section, the model-direct-call collapse, the tool→binding
- * bridge that binds the registry's agent-visible tools as `await tool.name(args)`
- * members (v0.1.5 Q8: one `tool` holder, no flat globals), and the three
- * delegation bridges — `agent` (spawn/fork), `agent_message`
- * (followup/report/interrupt), `agent_workflow` (workflow/ralph) — thin
- * adapters over the host-plane service layer (Wave5: the displaced native
- * delegation tools are masked, and these are the model's only reachable
- * delegation surface).
+ * agent-plane presentation: the `eval` tool and bindings for the calling
+ * agent's visible registry tools.
  * The Continual Harness (`refine`) and the compaction bridge (`compact`)
  * were removed in v0.1.8b — harness/refine became third-party territory, and
  * context compaction is the host runtime's business, not the REPL's.
@@ -29,9 +21,7 @@
  * component bundle: url-schemes, failover, compaction-tuning, remote, welcome,
  * and mobile each mount as their own composition row (their own subpath export,
  * one toggleable component on the native Plugins page). This row shares no
- * inject edge with them; the one cross-row ordering constraint — the
- * inherited-surface capture must precede the wire mask's restrict — is
- * owned by the mask listener itself (see ①½ below).
+ * inject edge with them.
  *
  * The presentation row registers against the harness tool registry the way
  * any dsh tool row must (shape-mirroring `dsh-agent-tool-presentation` and
@@ -93,10 +83,10 @@ import type {
 import type {} from '@deepseek-ai/dsh-tools'
 // Type-only (0.2.2): the PTC session events (`tool/ptc-dispatch{,-start}`)
 // and the `tools/ptc-dispatch-log` waterfall event declarations moved from
-// dsh-tools into the new tool-executor-ptc package — this import pulls their
+// dsh-tools into the tool-registry-ptc package — this import pulls their
 // augmentations so this file's own dispatch log keeps its typed carrier.
 // Erased at runtime: hosts without the package are unaffected.
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { toolCallId, type ToolCallId } from './tool-call-id.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -118,11 +108,8 @@ import { isFlatBindableName } from './py-sdk.ts'
 import { snapshotJsonValue } from './snapshot-json.ts'
 import type { JsonValue } from './snapshot-json.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { DASHRSubagentsSurface, DASHRWorkflowEngine } from './subagents-surface.ts'
-import { createAgentBridgeTools } from './bridges/index.ts'
 import { createLlmCompletionTool } from './llm-completion.ts'
 import { readFileSync } from 'node:fs'
-import { captureAllTools } from './native-capture.ts'
 
 
 
@@ -153,52 +140,6 @@ export const Config = z.intersect([
 
 /** The model-facing name of the DASHR cell transport. */
 export const EVAL_NAME = 'eval'
-
-/**
- * The wire-mask deny list (design D1): the upstream delegation and
- * guidance tools DASHR displaces from the model's surface. The list feeds
- * ONE registry-level mechanism — `tools.restrict({deny})` on the agent's
- * own scope layer at session-start — which removes every name from ALL
- * registry projections at once (wire schemas, catalog, SDK, REPL bindings,
- * by-name dispatch): the restricted-away names are gone for the model on
- * every surface, not hidden per-presentation. Two exemptions are registry
- * facts, not list policy: a name the host never registered is skipped (a
- * restriction may only name inherited tools), and a name registered on the
- * agent's OWN layer (the child-scoped native `report`, this composition's
- * bridges below, never through the masked name. `subagent` is deliberately
- * NOT in this list (v0.2.1b): its standard-preset registration
- * (`modelSelectionSettings: true`) lands on the agent's OWN layer, outside
- * registry restriction reach, so it stays visible on every surface and the
- * control prompt annotates it as an alias of the `agent` delegation tool.
- * `skill` was REMOVED from this list (2026-09-12, user ruling): the native
- * skill tool stays visible and self-surfaces its session catalog
- * (`<available_skills>` is gated on the tool's registry visibility — masking
- * the tool silenced the catalog). dashr's dual pipeline keeps `read
- * skill://<name>` as the addressing form alongside native invocation.
- * own URL wrappers) is exempt from restrictions by construction — the
- * capability it carries stays reachable through the captured-definition
- * bridges below, never through the masked name.
- */
-export const MASKED_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'send_message',
-  'report',
-  'list_agents',
-  'subagent_fork',
-  'interrupt_agent',
-  'workflow',
-  'ralph',
-])
-
-/**
- * The effective deny list the session-start wiring restricts. An alias of
- * {@link MASKED_TOOL_NAMES} today; a config override (a deployment naming
- * its own mask) slots in HERE and nowhere else — the constant is the single
- * source, so the mask never drifts between capture, restrict, and the
- * bridges that read captured definitions.
- */
-export const WIRE_MASKED_NAMES: ReadonlySet<string> = MASKED_TOOL_NAMES
-
-
 
 /**
  * The typed-rejection contract declared on EVERY flat tool namespace: a
@@ -487,13 +428,7 @@ export interface RunCellBridgeOptions {
    * never rethrow.
    */
   warn: (message: string) => void
-  /**
-   * Resolves the host-plane `ctx.subagents` service (or undefined when this
-   * composition has no subagent capability) for the `agent` /
-   * `agent_message` bridges. Read at run time so a host-side provider mounted
-   * later still becomes visible; absent means the bridge answers with a
-   * structured "unavailable" error, never a crash.
-   */
+
 }
 
 /**
@@ -689,7 +624,7 @@ export function createRunCellTool(registry: ToolRuntime, pipeline: ToolExecution
           name,
           arguments: normalized.dispatched,
           ...exec.agent ? { agent: exec.agent } : {},
-          parent: exec.token,
+          parent: { token: exec.token, host: exec.host },
           signal: runController.signal,
         }
         type DispatchOutcome = { isError: true; message: string } | { isError: false; value: JsonValue }
@@ -843,23 +778,9 @@ export function createRunCellTool(registry: ToolRuntime, pipeline: ToolExecution
         return outcome.value
       }
 
-      // ONE `tool.*` namespace (blueprint §2.2, OMP loopback): every bindable
-      // tool the CALLING AGENT can see becomes a MEMBER async callable
-      // `await tool.name(args)` — no flat globals, no prefix, no allowlist.
-      // This is a single-state auto-map over the registry's visible
-      // projection (design D3): the wire mask is a registry-level
-      // restriction installed at session-start, so every masked name is
-      // ALREADY absent from `schemas(exec.agent)` here — a cell binds
-      // exactly the surface the wire declared, one projection for both.
-      // A host tool registered later joins the next cell with zero wiring
-      // on this side. Names that cannot serve as members (exotic, reserved,
-      // underscore-leading — the policy shared with the renderer's
-      // isFlatBindableName, e.g. hyphenated or `__`-infixed MCP names) are
-      // simply not bound; the bridge instructions state that limit.
-      // Sub-dispatch re-resolves per call through the same view
-      // (exec.agent threads down).
+      // Bind the calling agent's currently visible registry entries.
       const toolFunctions: Record<string, ReplBindingFunction> = {}
-      for (const schema of registry.schemas(exec.agent)) {
+      for (const schema of registry.getAll(exec.agent)) {
         if (schema.name === EVAL_NAME) continue
         if (!isFlatBindableName(schema.name)) continue
         toolFunctions[schema.name] = async (args: unknown) => binding(schema.name)(args)
@@ -1029,101 +950,18 @@ export function apply(ctx: Context, config: Config): void {
     // ① The transport tool, an ordinary scoped registration (module doc
     // records the reservation delta). Registered through the injected
     // runtime context so the tool's lifetime follows the runtime service's.
-    const requireSubagents = (): DASHRSubagentsSurface | undefined => runtimeCtx.get('subagents')
-    // The `agent_workflow` engine resolver: workflowEngine is entry-local to
-    // the preset delegation group's realm, so plain ctx.get can never see it.
-    // `serviceForAgent` from the host's preset framework is the sanctioned
-    // read-addressing for a caller that already holds the agent (the
-    // api-proxy's own channel). Optional peer: preloaded once; an absent
-    // framework leaves the bridge answering a structured unavailable.
-    let serviceForAgent: ((ctx: Context, agent: Agent, name: string) => unknown) | undefined
-    {
-      const specifier = '@deepseek-ai/dsh-agent-presets'
-      void import(/* @vite-ignore */ specifier).then(
-        mod => { serviceForAgent = (mod as { serviceForAgent?: typeof serviceForAgent }).serviceForAgent },
-        () => { /* framework absent: the bridge degrades to unavailable */ },
-      )
-    }
-    const requireWorkflowEngine = (agent: ToolRunContext['agent']): DASHRWorkflowEngine | undefined => {
-      if (agent !== undefined && serviceForAgent !== undefined) {
-        const preset = serviceForAgent(runtimeCtx, agent, 'workflowEngine') as DASHRWorkflowEngine | undefined
-        if (preset !== undefined) return preset
-      }
-      // Root-realm fallback: a host that mounts the engine globally (and the
-      // test harness, whose fake provides it at the root) resolves here.
-      return runtimeCtx.get('workflowEngine') as DASHRWorkflowEngine | undefined
-    }
     // The staged pipeline over THIS mounting context (the same instance
     // `registry` projects): built here so the construction moment is exactly
     // when the inject wait guarantees `tools` is mounted.
-    const pipeline = new ToolExecutionPipeline(runtimeCtx)
+    const pipeline = new ToolExecutionPipeline(runtimeCtx, {
+      get: (name, scope) => registry.get(name, scope),
+    })
     runtimeCtx.tools.register(createRunCellTool(registry, pipeline, { requireRuntime, maxParallel, shapeDispatchLog, warn: (message: string) => logger.warn(message) }))
-    // ①¼ The three delegation bridges as REAL registry tools (same host
-    // layer as `eval`): the registry projection becomes the single source
-    // for wire, catalog, and REPL bindings alike — the auto-bridge picks
-    // them up with zero per-name wiring, and direct wire calls dispatch
-    // through the normal kernel pipeline with the usual audit events.
-    for (const bridgeTool of createAgentBridgeTools({ requireSubagents, requireWorkflowEngine })) {
-      runtimeCtx.tools.register(bridgeTool)
-    }
     // ①⅙ `llm_completion`: the first tool BORN in the registry-native form
     // (no bridge phase ever existed for it) — a one-shot, toolless, historyless
     // LLM call over the host-plane `ctx.llm` service, routed on the calling
     // agent's own provider/model selection.
     runtimeCtx.tools.register(createLlmCompletionTool({ requireLlm: () => runtimeCtx.get('llm') }))
-
-    // ①½ The wire mask (design D1): deny the displaced delegation names on
-    // the agent's OWN scope layer at session-start. Since the plugins-page
-    // component split (spec docs/specs/plugins-page-components/spec.md) the
-    // url-schemes wrappers live on a SEPARATE row (`dashr-url-schemes`)
-    // whose activation order cordis does not define against this one — so
-    // the ordering invariant is owned HERE, not assumed: the listener's
-    // first step fixes the pre-mask full snapshot via `captureAllTools`
-    // (idempotent shared-cache call; when the url-schemes row's listener
-    // already captured, the cache answers). The restrict therefore always
-    // runs AFTER the capture exists, whichever row activated first, and the
-    // masked delegation definitions stay reachable to the bridge through
-    // `getCapturedTools`. The mask lands on wire schemas, catalog, SDK,
-    // bindings, and by-name dispatch in ONE move. Names the host never
-    // registered are filtered against the agent's visible schemas first (a
-    // restriction may only name inherited tools — an unknown name throws); a
-    // visible name that still refuses (it sits on a non-restrictable layer,
-    // e.g. the child-scoped native `report`) is skipped — that layer is
-    // exempt by construction and the capability stays reachable through the
-    // captured-definition bridge.
-    const wireMasked = new WeakSet<Agent>()
-    runtimeCtx.on('agent/created', ({ agent }): undefined => {
-      if (wireMasked.has(agent)) return undefined
-      wireMasked.add(agent)
-      try {
-        // MUST precede the restrict below (see the comment above): freeze
-        // the agent's pre-mask inherited surface, masked delegation tools
-        // included.
-        captureAllTools(runtimeCtx, agent)
-        const visible = new Set(agent.ctx.tools.schemas(agent).map(schema => schema.name))
-        const deny = [...WIRE_MASKED_NAMES].filter(name => visible.has(name))
-        if (deny.length === 0) return undefined
-        try {
-          agent.ctx.tools.restrict({ deny })
-          return undefined
-        } catch {
-          // Fall through: at least one named tool sits on a layer the
-          // registry refuses to restrict; mask the rest one by one and
-          // skip each refusal (skipping is the documented behavior for
-          // own-layer names, not an error).
-        }
-        for (const name of deny) {
-          try {
-            agent.ctx.tools.restrict({ deny: [name] })
-          } catch {
-            // Non-restrictable (own-layer) name — exempt by construction.
-          }
-        }
-      } catch (error: unknown) {
-        logger.warn(`dashr-repl: wire mask failed for agent ${agent.id}: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    })
-
 
     // ①″ The sandbox escalation guidance context (v0.2.1b): under
     // workspace-write the model sees the sandbox policy but never the

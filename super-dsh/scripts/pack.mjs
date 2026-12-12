@@ -8,7 +8,7 @@
 import { execSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { packPackage } from './pack-package.mjs'
 import { buildBetterDash } from './build-better.mjs'
@@ -33,7 +33,13 @@ const run = (cmd, cwd) => execSync(cmd, {
   cwd,
   stdio: 'inherit',
   // claude-agent-sdk + zod 4 types blow the default heap under tsc.
-  env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=8192`.trim() },
+  // Match the test launcher: components without a local compiler must use the
+  // repository's declared Hub toolchain, not an unrelated global `tsc`.
+  env: {
+    ...process.env,
+    PATH: [join(LINE, 'superd-hub', 'node_modules', '.bin'), process.env.PATH ?? ''].join(delimiter),
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=8192`.trim(),
+  },
 })
 
 // Stale-output hygiene: the packed `files` list names whole `dist`/`lib`

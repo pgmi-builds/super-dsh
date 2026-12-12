@@ -2,7 +2,7 @@
  * `dsh-url-schemes`: DASHR's URL-aware I/O backend.
  *
  * Owns the URL resolver + URL-aware read/write/grep/glob tools + the scheme
- * handlers (`skill://`, `agent://`, `dsh://`, `ctx://`, `dvc://`,
+ * handlers (`skill://`, `dsh://`, `ctx://`, `dvc://`,
  * `http(s)://`). This module is also the COMPOSITION ROOT that wires the
  * independent `src/hashline` module (read chain + edit family) into one
  * plugin mount. Orthogonality (2026-09-13): `src/hashline` imports nothing
@@ -11,9 +11,7 @@
  * Mounted by its OWN composition row (`dashr-url-schemes` →
  * `better-dsh/url-schemes`, spec docs/specs/plugins-page-components/spec.md)
  * since the plugins-page component split — no longer a child plugin of
- * `dashr-repl`; the two rows share no inject edge, and the one cross-row
- * ordering constraint (capture before the wire mask's restrict) is owned by
- * the mask listener via {@link captureAllTools}'s shared cache.
+ * `dashr-repl`.
  *
  * The four tools are registered on the AGENT's own scope layer (via
  * `agent/session-start` + `agent.ctx.effect`), so they shadow the preset's
@@ -48,7 +46,6 @@ import { resolveDocsDir } from './docs-dir.ts'
 import { astReminderNotice, disposeAstReminders } from '../devices/ast/ast-reminder.ts'
 import { disposeLspGate, lspGateNotice, lspGateSyncOnLand } from '../devices/lsp/lsp-gate.ts'
 import { wrapFsWithSchemes } from '../fs-aware/wrap.ts'
-import { createAgentHandler } from './handlers/agent.ts'
 import { createCtxHandler } from './handlers/ctx.ts'
 import { generalSection } from './general-section.ts'
 import { createDshHandler } from './handlers/dsh.ts'
@@ -69,14 +66,8 @@ import { listDvcDevices } from './handlers/dvc.ts'
 /** Cordis plugin name. */
 export const name = 'dsh-url-schemes'
 
-/**
- * Required host-plane services — including the live agent registry
- * (`ctx.agents`, mounted by the `dsh-agent` row of `dsh-base`), which powers
- * the `agent://` roster's live `status` column. `replRuntime` is deliberately
- * NOT listed: nothing in this plugin reads it anymore (the `ctx://` handler
- * reads the calling agent out of the resolver env instead).
- */
-export const inject = ['tools', 'fs', 'skills', 'subagents', 'sessions', 'settings', 'agents', 'sessionPersistence']
+/** Required host-plane services. */
+export const inject = ['tools', 'fs', 'skills', 'settings', 'sessionPersistence']
 
 /** Feature gates (patch-line `config:` block) — see `./gates.ts`. */
 export type { ReadGates as UrlSchemesGates, UrlSchemesConfig } from './gates.ts'
@@ -160,19 +151,7 @@ async function installAgentTools(rootCtx: Context, agent: Agent, resolver: UrlRe
   //   （内）→ captured 原生 read（终端）。两模块互不 import：hashline 零
   //   出向引用；scheme wrapper 不识 hashline——组装只发生在这里。
   agent.ctx.effect(async () => {
-    // Capture the agent's FULL inherited surface BEFORE any wrapper
-    // registers on the agent's own scope layer — after registration the
-    // scoped lookup would resolve each name back to the wrapper itself
-    // (infinite recursion), and after the wire-mask restrict the masked
-    // names would read as absent. Order-independence across the two rows
-    // (this one and `dashr-repl`) is structural: the mask listener's first
-    // step is `captureAllTools`, so this call hits its pre-mask cache even
-    // when the mask ran first. `captureNativeTools` seeds the one full
-    // snapshot ({@link captureAllTools}) — read/write/grep/glob all delegate
-    // to it:
-    // the capture anchors on the SEMANTIC NAME, so whatever registered under
-    // `read` before us (native tool or another feature's wrapper) becomes the
-    // chassis terminal delegate.
+    // Capture inherited definitions before the wrappers shadow them.
     const native = captureNativeTools(rootCtx, agent)
     const disposers: Array<() => void> = []
 
@@ -290,7 +269,7 @@ export function apply(ctx: Context, config: UrlSchemesConfig | undefined): void 
   // FS-gate scheme resolution (change 2026-09-12-fs-scheme-resolution): wrap
   // the live ctx.fs instance so EVERY ctx.fs consumer — the platform's native
   // read/write/edit tools included — resolves file-type scheme URLs without
-  // any tool-layer participation. Session-layer schemes (ctx://, agent://,
+  // any tool-layer participation. Session-layer schemes (ctx://,
   // skill:// — the latter because the host skill registry's layered catalog
   // resolves only against a calling agent) answer the structured boundary
   // error here; the read tool's scheme branch
@@ -312,12 +291,6 @@ export function apply(ctx: Context, config: UrlSchemesConfig | undefined): void 
   }
 
   resolver.register('skill', createSkillHandler({ skills: ctx.skills, fs: ctx.fs }))
-  resolver.register('agent', createAgentHandler({
-    sessions: ctx.sessions,
-    subagents: ctx.subagents,
-    sessionPersistence: ctx.sessionPersistence,
-    agents: ctx.agents,
-  }))
   // Pass `docsDir` explicitly so the handler's fixed-depth `dirname×N` fallback
   // (broken under tsdown bundling) is never reached.
   resolver.register('dsh', createDshHandler({ settings: ctx.settings, docsDir: resolveDocsDir() }))

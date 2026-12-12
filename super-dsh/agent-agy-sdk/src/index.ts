@@ -33,19 +33,20 @@ import type {
   AgentHandle,
   AgentOptions,
   CreateAgentOptions,
+  CreateAgentFromDataOptions,
   ResumeAgentOptions,
   AgentSetup,
 } from "@deepseek-ai/dsh-agent";
 import type { LlmRuntime } from "@deepseek-ai/dsh-llm";
 import {
-  SessionLogOffset,
-  SessionPreparation,
-  interruptedTurnClosers,
   type Session,
   type SessionEvent,
   type SessionId,
 } from "@deepseek-ai/dsh-session";
-import type { SessionHandle, SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import type { SessionData } from "@deepseek-ai/dsh-session-data";
+import { raceCancellation, acquireSessionData } from "./session-data-lifecycle.js";
+import { SessionPreparation } from "@deepseek-ai/dsh-session-store";
+import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
 import { AgyBridgeClient } from "./agy-client.js";
 import { registerAntigravityPreset } from "./agent-preset-agy.js";
 import type { LiveAgyClient } from "./agent.js";
@@ -77,12 +78,6 @@ const trace = (...parts: unknown[]): void => {
   if (process.env.AGY_TRACE === "1") process.stderr.write(`[agy-sdk-provider ${Date.now() % 1_000_000}] ${parts.join(" ")}\n`);
 };
 
-/** An owned write handle plus the count of events already stored through it. */
-interface StoredSession {
-  readonly handle: SessionHandle;
-  storedCount: number;
-}
-
 /** Test/override knobs for the bridge child (prod: all unset). */
 export interface AgyProviderOptions {
   bridgePath?: string;
@@ -109,22 +104,8 @@ function hasConversationContent(events: readonly SessionEvent[]): boolean {
   });
 }
 
-/** Open a read handle, pull the complete stored log, close. */
-async function readStoredEvents(
-  persistence: SessionPersistence,
-  id: SessionId,
-  signal?: AbortSignal,
-): Promise<readonly SessionEvent[]> {
-  const handle = await persistence.open(id, "read", signal === undefined ? {} : { signal });
-  try {
-    return (await handle.read(0, undefined, signal === undefined ? {} : { signal })).events;
-  } finally {
-    await handle.close();
-  }
-}
-
 export class AgyProvider extends Service implements AgentFactory {
-  static inject: string[] = ["agents", "sessions", "llm", "agentDefaultModel", "settings"];
+  static inject: string[] = ["agents", "sessions", "sessionData", "llm", "agentDefaultModel", "settings"];
 
   /** Plain holder — prevents Cordis re-tracing the factory's ctx through a caller shadow. */
   private readonly runtime: { ctx: Context };
@@ -132,10 +113,18 @@ export class AgyProvider extends Service implements AgentFactory {
   private readonly home: string;
   private readonly opts: AgyProviderOptions;
   private defaultModelKey = "";
+  private readonly factoryAbort = new AbortController();
+  private readonly operations = new Set<Promise<AgentHandle>>();
+  private readonly ownedHandles = new Set<AgentHandle>();
 
   constructor(ctx: Context, opts: AgyProviderOptions = {}) {
     super(ctx, "agyProvider");
     this.runtime = { ctx };
+    ctx.effect(() => async () => {
+      this.factoryAbort.abort(new Error("Agy provider disposed"));
+      await Promise.allSettled([...this.operations]);
+      await Promise.allSettled([...this.ownedHandles].map((handle) => handle.dispose()));
+    }, "agyProvider.ownedAgents");
     this.opts = opts;
     this.home = this.resolveHome();
     trace(`home: worldHome=${this.home}`);
@@ -283,140 +272,84 @@ export class AgyProvider extends Service implements AgentFactory {
     });
   }
 
-  async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
-    const loopCtx = this.runtime.ctx;
-    const id = options.sessionId;
-    const meta = options.meta ?? {};
-    const cwd = meta.cwd;
-
-    if (meta.parentSession !== undefined) {
-      throw new Error(`cannot fork session "${meta.parentSession}" onto the Agy provider: Antigravity has no native session fork`);
-    }
-
-    const persistence = this.requirePersistence("create");
-    const spawnCwd = validatedCwd(cwd) ?? process.cwd();
-    trace(`create id=${id} spawnCwd=${spawnCwd}`);
-
-    // Full-lazy (§14-i): construct the client (spawns NOTHING); the bridge
-    // child materializes on the first real prompt.
-    const client = this.createLiveClient(spawnCwd, agentOptionsModel(options.agentOptions), options.agentOptions?.reasoningEffort);
-
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-      ...(meta === undefined ? {} : { meta }),
-      ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
-    }));
-    let stored: StoredSession | undefined;
-    let handedOff = false;
-    try {
-      stored = await this.createStoredSession(persistence, preparation.session, options.signal);
-      upsertSession(this.home, String(id), { conversationId: null, cwd: spawnCwd, createdAt: Date.now(), preset: null });
-      handedOff = true;
-      const agentOptions = await this.sessionAgentOptions(options.agentOptions);
-      return await setupAndPublish(
-        loopCtx,
-        ownerCtx,
-        id,
-        agentOptions,
-        options.setup,
-        preparation.session,
-        client,
-        "startup",
-        { enterSession: true, preparation },
-        stored,
-        this.agentRuntime(spawnCwd),
-        () => this.followConversationId(id, client),
-      );
-    } catch (error) {
-      trace(`create ${id} THREW: ${String(error)}`);
-      void client.close();
-      if (!handedOff) await stored?.handle.close().catch(() => { });
-      throw error;
-    } finally {
-      if (!handedOff) preparation[Symbol.dispose]();
-    }
+  private track(operation: Promise<AgentHandle>): Promise<AgentHandle> {
+    this.operations.add(operation);
+    void operation.finally(() => this.operations.delete(operation)).catch(() => {});
+    return operation;
   }
 
-  async resume(ownerCtx: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
-    const loopCtx = this.runtime.ctx;
-    const id = options.resumeSessionId;
+  private async withOwner<T>(owner: Context, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    owner.fiber.assertActive();
+    const abort = new AbortController();
+    const unfollow = owner.effect(() => () => abort.abort(new Error("Agy owner disposed")), "agyProvider.startup");
+    const fused = AbortSignal.any([this.factoryAbort.signal, abort.signal, ...(signal === undefined ? [] : [signal])]);
+    try { fused.throwIfAborted(); return await run(fused); }
+    finally { await unfollow(); }
+  }
 
-    // Identity ("mapping only") with BLANK-SESSION TOLERANCE (2026-09-18,
-    // dev-rules §14 i — pi doctrine mirror): the Dash host eagerly resumes on
-    // view/model-change, so a never-materialized session (no record, or a
-    // record whose native conversation never produced a turn) resumes AS
-    // FRESH — zero processes until the first prompt. A MISSING record with
-    // conversation-bearing DSH log content stays a genuine orphan → fail loud.
-    const record = sessionRecord(this.home, String(id));
-    const blank = record === undefined || record.conversationId === null || record.conversationId === "";
-    trace(`resume id=${id} record=${record === undefined ? "MISSING" : record.conversationId ?? "NO-CONVERSATION"}${blank ? " (blank-tolerant)" : ""}`);
+  createAgent(owner: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    return this.track(this.withOwner(owner, options.signal, async (signal) => {
+      if (options.meta?.parentSession !== undefined) throw new Error(`cannot fork session "${options.meta.parentSession}" onto the Agy provider: Antigravity has no native session fork`);
+      this.requirePersistence("create");
+      const data = await acquireSessionData(() => this.runtime.ctx.sessionData.create(options.sessionId, options.meta, { ...options, signal }), signal);
+      return this.createFromDataOwned(owner, data, { mode: "create", agentOptions: options.agentOptions, setup: options.setup, signal });
+    }));
+  }
 
-    const persistence = this.requirePersistence("resume");
+  resume(owner: Context, options: ResumeAgentOptions): Promise<AgentHandle> {
+    return this.track(this.withOwner(owner, options.signal, async (signal) => {
+      this.requirePersistence("resume");
+      const data = await acquireSessionData(() => this.runtime.ctx.sessionData.open(options.resumeSessionId, { mode: "write", signal }), signal);
+      return this.createFromDataOwned(owner, data, { mode: "restore", agentOptions: options.agentOptions, setup: options.setup, signal });
+    }));
+  }
 
-    let orphanCheck: readonly SessionEvent[] | undefined;
-    if (record === undefined) {
-      orphanCheck = await readStoredEvents(persistence, id, options.signal);
-      if (hasConversationContent(orphanCheck)) {
+  createFromData(owner: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    let accepted = false;
+    const operation = this.withOwner(owner, options.signal, (signal) => {
+      accepted = true;
+      return this.createFromDataOwned(owner, data, { ...options, signal });
+    }).catch(async (error) => { if (!accepted) await data.close().catch(() => {}); throw error; });
+    return this.track(operation);
+  }
+
+  private async createFromDataOwned(owner: Context, data: SessionData, options: CreateAgentFromDataOptions & { signal: AbortSignal }): Promise<AgentHandle> {
+    const id = data.header.id;
+    let client: LiveAgyClient | undefined;
+    let preparation: SessionPreparation | undefined;
+    try {
+      options.signal.throwIfAborted();
+      const events = await raceCancellation(data.readEvents(), options.signal);
+      const record = sessionRecord(this.home, String(id));
+      if (options.mode === "create" && data.header.parentSession !== undefined) {
+        throw new Error(`cannot create session "${id}" onto the Agy provider: Antigravity has no native session fork`);
+      }
+      if (options.mode === "restore" && record === undefined && hasConversationContent(events)) {
         const error = new Error(`cannot resume session "${id}": no Antigravity conversation is recorded for this Dash session id — start a new session`);
         (error as Error & { code?: string }).code = "CONVERSATION_NOT_FOUND";
         throw error;
       }
-    }
+      const blank = options.mode === "create" || record?.conversationId == null || record.conversationId === "";
+      const cwd = blank ? validatedCwd(options.mode === "create" ? data.header.cwd : record?.cwd ?? data.header.cwd) ?? process.cwd() : validatedCwd(record?.cwd);
+      if (cwd === undefined) throw new Error(`cannot resume session "${id}": its recorded working directory no longer exists`);
 
-    const spawnCwd = blank
-      ? (record !== undefined ? validatedCwd(record.cwd) ?? process.cwd() : process.cwd())
-      : (() => {
-          const verified = validatedCwd(record!.cwd);
-          if (verified === undefined) {
-            throw new Error(`cannot resume session "${id}": its recorded working directory no longer exists`);
-          }
-          return verified;
-        })();
-
-    const client = this.createLiveClient(spawnCwd, agentOptionsModel(options.agentOptions), options.agentOptions?.reasoningEffort);
-
-    let handle: SessionHandle | undefined;
-    let stored: StoredSession | undefined;
-    let preparation: SessionPreparation | undefined;
-    let handedOff = false;
-    try {
-      handle = await persistence.open(id, "write", options.signal === undefined ? {} : { signal: options.signal });
-      const cold = await handle.read(0, undefined, options.signal === undefined ? {} : { signal: options.signal });
-      const closers = interruptedTurnClosers(cold.events);
-      if (closers.length > 0) await handle.append(closers);
-      preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-        seed: [...cold.events, ...closers],
-        meta: structuredClone(handle.header),
-        inheritedEventCount: handle.inheritedEventCount,
-        eventState: cold.eventState,
-      }));
-      stored = { handle, storedCount: cold.events.length + closers.length };
-      trace(`resume id=${id} seeded ${cold.events.length} events (+${closers.length} closers)`);
-      handle = undefined;
-      handedOff = true;
-      const agentOptions = await this.sessionAgentOptions(options.agentOptions);
-      return await setupAndPublish(
-        loopCtx,
-        ownerCtx,
-        id,
-        agentOptions,
-        options.setup,
-        preparation.session,
-        client,
-        "resume",
-        { enterSession: true, preparation },
-        stored,
-        this.agentRuntime(spawnCwd),
-        () => this.followConversationId(id, client),
-      );
+      client = this.createLiveClient(cwd, agentOptionsModel(options.agentOptions), options.agentOptions?.reasoningEffort);
+      preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(data, { mode: options.mode }));
+      if (options.mode === "create") upsertSession(this.home, String(id), { conversationId: null, cwd, createdAt: Date.now(), preset: null });
+      const liveClient = client;
+      let owned: AgentHandle | undefined;
+      const handle = await setupAndPublish(this.runtime.ctx, owner, id, this.sessionAgentOptions(options.agentOptions), options.setup,
+        preparation.session, client, options.mode === "create" ? "startup" : "resume", { enterSession: true, preparation }, data,
+        this.agentRuntime(cwd), () => this.followConversationId(id, liveClient), options.signal,
+        () => { if (owned !== undefined) this.ownedHandles.delete(owned); });
+      owned = { agent: handle.agent, dispose: handle.dispose };
+      this.ownedHandles.add(owned);
+      return owned;
     } catch (error) {
-      trace(`resume ${id} THREW: ${String(error)}`);
-      void client.close();
-      if (!handedOff) await handle?.close().catch(() => { });
+      await client?.close().catch(() => {});
+      await data.close().catch(() => {});
       throw error;
-    } finally {
-      if (!handedOff) preparation?.[Symbol.dispose]();
-    }
+    } finally { preparation?.[Symbol.dispose](); }
   }
 
 /**
@@ -469,24 +402,6 @@ export class AgyProvider extends Service implements AgentFactory {
     };
   }
 
-  private async createStoredSession(
-    persistence: SessionPersistence,
-    session: Session,
-    signal?: AbortSignal,
-  ): Promise<StoredSession> {
-    const handle = await persistence.create(session.header, {
-      inheritedEventCount: session.inheritedEventCount,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    return { handle, storedCount: 0 };
-  }
-}
-
-/** Durable flush of the session's pre-publication suffix. */
-async function appendUnstoredSuffix(stored: StoredSession, session: Session): Promise<void> {
-  const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
-  if (suffix.length > 0) await stored.handle.append(suffix);
-  stored.storedCount += suffix.length;
 }
 
 /** Shared create/resume transaction (module-level: Cordis tracing proxy). */
@@ -500,9 +415,11 @@ async function setupAndPublish(
   client: LiveAgyClient,
   source: "startup" | "resume",
   opts: { enterSession: boolean; preparation?: SessionPreparation },
-  stored: StoredSession,
+  data: SessionData,
   runtimeInfo: AgyAgentRuntimeInfo,
   onTurnDone: () => void,
+  signal: AbortSignal,
+  onDisposed: () => void,
 ): Promise<AgentHandle> {
   const runtime: AgyAgentRuntimeInfo = { ...runtimeInfo, onTurnDone };
   let detachSession: (() => void) | undefined;
@@ -510,6 +427,13 @@ async function setupAndPublish(
   let agent: AgyAgent | undefined;
   let idleExit: (() => void) | undefined;
   try {
+    signal.throwIfAborted();
+    await raceCancellation(data.flush(), signal);
+    signal.throwIfAborted();
+    if (opts.enterSession) {
+      detachSession = loopCtx.sessions.enter(session);
+      loopCtx.sessions.announce(session);
+    }
     agent = new AgyAgent(loopCtx, id, agentOptions, session, client, () => idleExit?.(), runtime);
 
     // Pin THIS session to the agy route (static resolution — synchronous).
@@ -527,31 +451,20 @@ async function setupAndPublish(
       trace(`session route pin failed: ${String(error)}`);
     }
 
-    const commit = await setup?.(agent.ctx, agent);
-
+    const commit = await raceCancellation(setup?.(agent.ctx, agent), signal);
+    signal.throwIfAborted();
     commit?.commit();
-    await appendUnstoredSuffix(stored, session);
-
-    if (opts.enterSession) {
-      detachSession = agent.ctx.sessions.enter(session);
-      agent.ctx.sessions.announce(session);
-    }
     detachAgent = loopCtx.agents.enter(agent);
-    // 0.1.6: announce(agent, source) is required, async, and emits agent/created
-    // itself — the manual agent/session-start emission is gone upstream.
-    await loopCtx.agents.announce(agent, source);
+    await raceCancellation(loopCtx.agents.announce(agent, source, signal), signal);
+    signal.throwIfAborted();
 
-    let disposed = false;
+    let disposing: Promise<void> | undefined;
     let unfollowOwner: (() => void) | undefined;
-    const dispose = async (): Promise<void> => {
-      if (disposed) return;
-      disposed = true;
+    const dispose = (): Promise<void> => disposing ??= Promise.resolve().then(async () => {
       unfollowOwner?.();
-      await agent?.dispose();
-      detachAgent?.();
-      detachSession?.();
-      await stored.handle.close();
-    };
+      try { await agent?.dispose(); }
+      finally { try { await data.close(); } finally { detachAgent?.(); detachSession?.(); onDisposed(); } }
+    });
     idleExit = () => {
       void dispose().catch((error) => {
         loopCtx.logger.warn(`agy-sdk-provider: teardown of ${id} failed: ${String(error)}`);
@@ -569,11 +482,9 @@ async function setupAndPublish(
     trace(`setupAndPublish ${id} FAILED: ${String(error)}`);
     detachAgent?.();
     detachSession?.();
-    void agent?.dispose().catch(() => { });
-    void client.close();
+    await agent?.dispose().catch(() => { });
+    await client.close().catch(() => { });
     throw error;
-  } finally {
-    opts.preparation?.[Symbol.dispose]();
   }
 }
 

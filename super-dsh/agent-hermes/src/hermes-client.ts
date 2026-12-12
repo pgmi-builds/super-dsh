@@ -426,6 +426,16 @@ export class HermesGatewayClient {
       : { command: python, args: ["-m", "tui_gateway.entry"], cwd: opts.cwd ?? root, env };
     this.#trace(`spawn transport=${transport} cmd=${childSpec.command} args=${JSON.stringify(childSpec.args)}`);
     this.#child = gatewayFactory(childSpec);
+    const child = this.#child;
+    child.stdin?.on("error", (error: Error) => {
+      // Keep this listener after close or retry: stream errors can arrive after
+      // the child was replaced or the best-effort session.close write.
+      if (this.#child !== child || this.#closed) {
+        this.#trace(`late stdin error: ${String(error)}`);
+        return;
+      }
+      this.#preReadyFailure(error);
+    });
 
     // The ready gate is created ONCE and survives every pre-ready respawn —
     // replacing it would orphan callers awaiting the earlier object.
@@ -754,7 +764,8 @@ export class HermesGatewayClient {
     try {
       this.#child?.stdin?.write(`${JSON.stringify(frame)}\n`);
     } catch (error) {
-      this.#trace(`stdin write failed: ${String(error)}`);
+      if (this.#closed) this.#trace(`stdin write failed during close: ${String(error)}`);
+      else this.#preReadyFailure(error instanceof Error ? error : new Error(String(error)));
     }
   }
 

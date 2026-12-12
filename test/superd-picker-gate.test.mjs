@@ -1,60 +1,53 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 
-/**
- * Plan A of the 2026-11-07 desktop picker report (implemented 2026-11-08):
- * the browse backend row is gated OFF on the desktop profile (the Desktop host
- * ships <NativeDirectoryPicker> and the directoryPicker seam allows exactly
- * one backend — a second registration loses the race and warns on every
- * install/enable). The gate must be a Loader `!!js` expression so every mount
- * decision re-evaluates it, and the surface row must stay ungated (a mounted
- * surface keeps the workspace picker's directory-flow hole occupied and
- * auto-hides without the browse capability).
- */
-const require = createRequire(import.meta.url)
-const repoRoot = fileURLToPath(new URL('..', import.meta.url))
-const yaml = require(require.resolve('js-yaml', { paths: [`${repoRoot}upstream/deepseek-harness/apps/cli`] }))
+// RC1's web-app owns the adaptive picker and both client factories. Super D
+// must not disable that row or mount another concrete backend next to it.
+const root = fileURLToPath(new URL('..', import.meta.url))
+const require = createRequire(`${root}upstream/deepseek-harness/apps/cli/package.json`)
+const { parseEntryYaml } = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis-plugin-include')))
+const { composeEntries } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')))
+const { BACKEND_PACKAGES, resolveDirectoryPickerBackend } = await import(
+  pathToFileURL(`${root}upstream/deepseek-harness/packages/host/directory-picker-auto/lib/index.js`),
+)
+const load = (path) => parseEntryYaml(readFileSync(path, 'utf8'))
+const webPatch = load(`${root}upstream/deepseek-harness/packages/bundle/web-app/cordis.patch.yml`)
+const superPatch = load(`${root}super-dsh/cordis.patch.yml`)
+const rows = composeEntries([webPatch, superPatch])
+const matching = (name) => rows.filter((row) => row.name === name && row.disabled !== true)
 
-// The Loader's own YAML dialect: the global !!js tag carries the raw expression.
-const entryListSchema = yaml.JSON_SCHEMA.extend(new yaml.Type('tag:yaml.org,2002:js', {
-  kind: 'scalar',
-  construct: (data) => ({ __jsExpr: data }),
-}))
-
-const patch = yaml.load(readFileSync(`${repoRoot}super-dsh/cordis.patch.yml`, 'utf8'), { schema: entryListSchema })
-const rows = patch[0].insert
-const backend = rows.find((row) => row.id === 'directory-picker-browse')
-const surface = rows.find((row) => row.id === 'directory-picker-browse-surface')
-
-test('super-dsh patch parses in the Loader dialect', () => {
+test('super-dsh and upstream web-app patches parse with the Loader schema', () => {
+  assert.ok(Array.isArray(superPatch) && superPatch.length > 0)
   assert.ok(Array.isArray(rows) && rows.length > 0)
-  assert.ok(backend, 'directory-picker-browse row exists')
-  assert.ok(surface, 'directory-picker-browse-surface row exists')
 })
 
-test('browse backend is gated OFF on the desktop profile via a Loader !!js expression', () => {
-  assert.equal(backend.name, '@deepseek-ai/dsh-host-directory-picker-browse')
-  const gate = backend.disabled
-  assert.ok(gate && typeof gate === 'object' && '__jsExpr' in gate, 'disabled must be a !!js expression, not a literal')
-  assert.match(gate.__jsExpr, /profileContext/)
-  assert.match(gate.__jsExpr, /desktop/)
-  // Evaluate the expression exactly like vendor/loader config/utils.ts does.
-  const evaluate = new Function('ctx', 'expr', 'with (ctx) { return eval(expr) }')
-  const desktopCtx = { get: (name) => (name === 'profileContext' ? { name: 'desktop' } : undefined) }
-  const webCtx = { get: (name) => (name === 'profileContext' ? { name: 'superd-pub' } : undefined) }
-  assert.equal(Boolean(evaluate(desktopCtx, gate.__jsExpr)), true, 'desktop profile: row stays down')
-  assert.equal(Boolean(evaluate(webCtx, gate.__jsExpr)), false, 'web/remote profile: row mounts')
+test('composed GUI keeps exactly one adaptive picker and no fixed backend', () => {
+  const picker = rows.filter((row) => row.id === 'directory-picker')
+  assert.equal(picker.length, 1)
+  assert.equal(picker[0].name, '@deepseek-ai/dsh-host-directory-picker-auto')
+  assert.equal(picker[0].disabled, undefined)
+  for (const name of Object.values(BACKEND_PACKAGES)) assert.deepEqual(matching(name), [])
 })
 
-test('browse surface row stays mounted everywhere (hole occupancy, auto-hide)', () => {
-  assert.equal(surface.name, '@deepseek-ai/dsh-client-ui-directory-picker-browse')
-  assert.equal(surface.disabled, undefined)
+test('composed GUI retains one upstream factory for each picker surface', () => {
+  for (const kind of ['browse', 'native']) {
+    const name = `@deepseek-ai/dsh-client-ui-directory-picker-${kind}`
+    const surfaces = matching(name)
+    assert.equal(surfaces.length, 1, `${name} is registered once`)
+    assert.equal(surfaces[0].id, `ui-directory-picker-${kind}`)
+    assert.equal(surfaces[0].disabled, undefined)
+  }
 })
 
-test('the auto picker row stays disabled (browse is the only web flow)', () => {
-  const auto = patch.find((entry) => entry.id === 'directory-picker' && entry.disabled === true)
-  assert.ok(auto, 'the - id: directory-picker / disabled: true override stays')
+test('adaptive picker selects from host facts instead of profile names', () => {
+  const attended = { bindHost: '127.0.0.1', allowsRemoteAuthorities: false, ssh: false,
+    platform: 'linux', linuxChooser: true, env: { DISPLAY: ':1' } }
+  assert.equal(resolveDirectoryPickerBackend(attended), 'native')
+  assert.equal(resolveDirectoryPickerBackend({ ...attended, allowsRemoteAuthorities: true }), 'browse')
+  assert.equal(resolveDirectoryPickerBackend({ ...attended, bindHost: '0.0.0.0' }), 'browse')
+  assert.equal(resolveDirectoryPickerBackend({ ...attended, ssh: true }), 'browse')
+  assert.equal(resolveDirectoryPickerBackend({ ...attended, linuxChooser: false }), 'browse')
 })

@@ -194,7 +194,7 @@ it('real scoped Agent disposal awaits partitioned Hub worker, socket and origin 
 
 // Task 1 (native shortcut spec): copy takes ordered native argv; one-shot
 // CLI routes use argv, two-segment cross-endpoint routes use mutually
-// exclusive pullArgv/pushArgv; verify/mkdir stay only on the Hub/local lane.
+// exclusive pullArgv/pushArgv; verified digests stay on the Hub/local lane.
 it('accepts argv for CLI peers and pullArgv/pushArgv for two-segment routes; Hub/local lane rejects CLI options', async () => {
     const { createRealRemoteHarness } = await import('./real-harness.ts');
     const h = await createRealRemoteHarness({ copies: 1 }), home = await mkdtemp(join(tmpdir(), 'copy-argv-'));
@@ -266,10 +266,10 @@ it('copies local↔SSH with native scp and ordered argv; no forced verification 
     })
 }, 40000);
 
-// Native CLI routes refuse verify (staged-lane-only, D1=A tier language);
+// Native CLI routes refuse verify:true (staged-lane-only, D1=A tier language);
 // mkdir is now a native default (D3, 2026-10-17) and mkdir:false is accepted
 // with created:'n-a'. scp -R also hides inside short-option clusters.
-it('native scp routes refuse verify, accept mkdir:false as n-a, and reject -R inside option clusters', async () => {
+it('native scp routes refuse verify:true, accept mkdir:false as n-a, and reject -R inside option clusters', async () => {
     const { withSshFixture } = await import('./ssh-fixture.ts');
     await withSshFixture(async f => {
         const d = new RemoteDriver({ nativeArgvFor: argv => (argv[0] === 'ssh' || argv[0] === 'scp') ? f.isolateOpts(argv) : argv });

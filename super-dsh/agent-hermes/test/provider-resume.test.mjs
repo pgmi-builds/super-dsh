@@ -189,7 +189,197 @@ test("followGatewaySessionId unsubscribes after the first adoption (one material
  const home=mkdtempSync(join(tmpdir(),"blank-adopt-"));
  upsertSession(home,"session-draft",{gatewaySessionId:null, gatewayStoredSessionId:null,cwd:home,createdAt:Date.now(),preset:null});
  const ctx=providerContext(home,{persistence:false});
- ctx.provide("sessionPersistence",{open:async (_id,access)=>{if(access==="write")throw new Error("blank write adoption reached");return {read:async()=>({events:[{type:"model/selection",data:{provider:"p",model:"m"}}]}),close:async()=>{}};}});
+ ctx.provide("sessionPersistence",{open:async ()=>({read:async()=>({events:[{type:"model/selection",data:{provider:"p",model:"m"}}]}),close:async()=>{}})});
+ ctx.provide("sessionData",{open:async (_id,options)=>{assert.equal(options.mode,"write");throw new Error("blank write adoption reached");}});
  const provider=new HermesProvider(ctx);
  await assert.rejects(provider.resume(ctx,{resumeSessionId:"session-draft"}),/blank write adoption reached/);
  });
+
+test("create and restore close owned data when preparation fails", async () => {
+  for (const mode of ["create", "restore"]) {
+    const home = mkdtempSync(join(tmpdir(), "hermes-data-"));
+    const ctx = providerContext(home);
+    let closed = 0;
+    const data = { close: async () => { closed++; } };
+    ctx.provide("sessionData", {
+      create: async (id) => { assert.equal(id, "session-data"); return data; },
+      open: async (id, options) => { assert.equal(id, "session-data"); assert.equal(options.mode, "write"); return data; },
+    });
+    ctx.provide("sessions", { prepare(received, options) {
+      assert.equal(received, data);
+      assert.equal(options.mode, mode);
+      throw new Error("preparation failed");
+    } });
+    const provider = new HermesProvider(ctx);
+    if (mode === "restore") upsertSession(home, "session-data", {
+      gatewaySessionId: "live", gatewayStoredSessionId: "stored", cwd: home, createdAt: Date.now(), preset: "danger-full-access",
+    });
+    const operation = mode === "create"
+      ? provider.createAgent(ctx, { sessionId: "session-data", meta: { cwd: home } })
+      : provider.resume(ctx, { resumeSessionId: "session-data" });
+    await assert.rejects(operation, /preparation failed/);
+    assert.equal(closed, 1);
+  }
+});
+
+test("unsupported createFromData closes caller-owned data", async () => {
+  const home = mkdtempSync(join(tmpdir(), "hermes-data-"));
+  const ctx = providerContext(home);
+  const provider = new HermesProvider(ctx);
+  let closed = 0;
+  await assert.rejects(provider.createFromData(ctx, { close: async () => { closed++; } }, { mode: "create" }), /no native session fork or import/);
+  assert.equal(closed, 1);
+});
+
+test("late create and open data are closed after signal or owner cancellation", async () => {
+  for (const mode of ["create", "restore"]) for (const cancellation of ["signal", "owner"]) {
+    const home = mkdtempSync(join(tmpdir(), "hermes-late-"));
+    const ctx = providerContext(home);
+    let resolveData;
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    const pending = new Promise(resolve => { resolveData = resolve; });
+    ctx.provide("sessionData", {
+      create: () => { entered(); return pending; },
+      open: () => { entered(); return pending; },
+    });
+    let disposeOwner;
+    const owner = { effect(register) { disposeOwner = register(); return () => {}; } };
+    const controller = new AbortController();
+    const provider = new HermesProvider(ctx);
+    if (mode === "restore") upsertSession(home, "session-late", {
+      gatewaySessionId: "live", gatewayStoredSessionId: "stored", cwd: home, createdAt: Date.now(), preset: "danger-full-access",
+    });
+    const result = mode === "create"
+      ? provider.createAgent(owner, { sessionId: "session-late", meta: { cwd: home }, signal: controller.signal })
+      : provider.resume(owner, { resumeSessionId: "session-late", signal: controller.signal });
+    await started;
+    if (cancellation === "signal") controller.abort(new Error("cancelled by caller"));
+    else disposeOwner();
+    await assert.rejects(result, /cancelled by caller|owner disposed/);
+    let closed = 0;
+    resolveData({ close: async () => { closed++; } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, 1, `${mode} ${cancellation}`);
+  }
+});
+
+test("setup failure closes acquired session data", async () => {
+  const home = mkdtempSync(join(tmpdir(), "hermes-setup-"));
+  const ctx = providerContext(home);
+  let closed = 0;
+  const data = { close: async () => { closed++; }, flush: async () => {} };
+  const session = { id: "session-setup", snapshotEvents: () => [], append: () => {} };
+  ctx.provide("sessionData", { create: async () => data });
+  ctx.provide("sessions", { prepare: () => session, enter: () => () => {}, announce: () => {} });
+  const provider = new HermesProvider(ctx);
+  provider.catalog = async () => ({ models: [], provider: "hermes" });
+  await assert.rejects(provider.createAgent(ctx, {
+    sessionId: "session-setup", meta: { cwd: home }, setup: async () => { throw new Error("setup failed"); },
+  }), /setup failed/);
+  assert.equal(closed, 1);
+});
+
+test("cancelled pending setup closes data and never commits its late result", async () => {
+  const home = mkdtempSync(join(tmpdir(), "hermes-setup-abort-"));
+  const ctx = providerContext(home);
+  let closed = 0, commits = 0, resolveSetup, setupStarted;
+  const started = new Promise(resolve => { setupStarted = resolve; });
+  const pending = new Promise(resolve => { resolveSetup = resolve; });
+  const data = { close: async () => { closed++; }, flush: async () => {} };
+  const session = { id: "session-setup-abort", snapshotEvents: () => [], append: () => {} };
+  ctx.provide("sessionData", { create: async () => data });
+  ctx.provide("sessions", { prepare: () => session, enter: () => () => {}, announce: () => {} });
+  const provider = new HermesProvider(ctx);
+  provider.catalog = async () => ({ models: [], provider: "hermes" });
+  const controller = new AbortController();
+  const result = provider.createAgent(ctx, {
+    sessionId: "session-setup-abort", meta: { cwd: home }, signal: controller.signal,
+    setup: () => { setupStarted(); return pending; },
+  });
+  await started;
+  controller.abort(new Error("cancelled setup"));
+  await assert.rejects(result, /cancelled setup/);
+  assert.equal(closed, 1);
+  resolveSetup({ commit() { commits++; } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commits, 0);
+});
+
+test("setup writes to a real announced Session and cleanup removes it", async () => {
+  const { MemorySessionDataService } = await import("@deepseek-ai/dsh-agent-loop-testkit");
+  const { default: SessionStore } = await import("@deepseek-ai/dsh-session-store");
+  const home = mkdtempSync(join(tmpdir(), "hermes-real-session-"));
+  const ctx = new Context();
+  ctx.provide("dshHomePath", home);
+  ctx.provide("sessionPersistence", {});
+  ctx.provide("agents", { setFactory() {}, enter: () => () => {}, announce: async () => {} });
+  await ctx.plugin(MemorySessionDataService);
+  await ctx.plugin(SessionStore);
+  const provider = await new Promise(resolve => {
+    ctx.inject(["sessions", "sessionData"], inner => { resolve(new HermesProvider(inner)); });
+  });
+  provider.catalog = async () => ({ models: [], provider: "hermes" });
+  let observed;
+  const handle = await provider.createAgent(ctx, {
+    sessionId: "session-setup-real", meta: { cwd: home },
+    setup: async (_ctx, agent) => {
+      observed = agent.session.append("model/selection", { provider: "hermes", model: "example" });
+    },
+  });
+  assert.equal(observed.type, "model/selection");
+  assert.equal(ctx.sessions.get("session-setup-real"), handle.agent.session);
+  assert.equal(handle.agent.session.snapshotEvents().at(-1).type, "model/selection");
+  await handle.dispose();
+  assert.equal(ctx.sessions.get("session-setup-real"), undefined);
+  await ctx.fiber.dispose();
+});
+
+test("agent creation listener receives cancellation and rolls back real registries", async () => {
+  const { MemorySessionDataService } = await import("@deepseek-ai/dsh-agent-loop-testkit");
+  const { default: SessionStore } = await import("@deepseek-ai/dsh-session-store");
+  const { default: SessionProjectionRegistry } = await import("@deepseek-ai/dsh-session-projection");
+  const { default: AgentRegistry } = await import("@deepseek-ai/dsh-agent");
+  let closes = 0;
+  class TrackingData extends MemorySessionDataService {
+    async create(...args) {
+      const data = await super.create(...args);
+      const close = data.close.bind(data);
+      data.close = async () => { closes++; return close(); };
+      return data;
+    }
+  }
+  const home = mkdtempSync(join(tmpdir(), "hermes-announce-abort-"));
+  const ctx = new Context();
+  ctx.provide("dshHomePath", home);
+  ctx.provide("sessionPersistence", {});
+  await ctx.plugin(TrackingData);
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(AgentRegistry);
+  let listenerStarted;
+  const started = new Promise(resolve => { listenerStarted = resolve; });
+  ctx.on("agent/created", async ({ signal }) => {
+    listenerStarted();
+    if (!signal) return await new Promise(() => {});
+    if (signal.aborted) return;
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  });
+  const provider = await new Promise(resolve => {
+    ctx.inject(["agents", "sessions", "sessionData"], inner => { resolve(new HermesProvider(inner)); });
+  });
+  provider.catalog = async () => ({ models: [], provider: "hermes" });
+  const controller = new AbortController();
+  const result = provider.createAgent(ctx, { sessionId: "session-announce", meta: { cwd: home }, signal: controller.signal });
+  await started;
+  controller.abort(new Error("announce cancelled"));
+  const outcome = await Promise.race([
+    result.then(() => "resolved", error => error.message),
+    new Promise(resolve => setTimeout(() => resolve("TIMEOUT"), 100)),
+  ]);
+  assert.equal(outcome, "announce cancelled");
+  assert.equal(ctx.agents.get("session-announce"), undefined);
+  assert.equal(ctx.sessions.get("session-announce"), undefined);
+  assert.equal(closes, 1);
+  await ctx.fiber.dispose();
+});

@@ -59,7 +59,7 @@ async function rejectionCode(promise: Promise<unknown>): Promise<string> {
 
 /**
  * Test resolver: `skill` is path-backed (resolves `skill://<rest>` under
- * `/srv/skills`), `agent` is content-backed (fixed text). Handler-side paths
+ * `/srv/skills`), `example` is content-backed (fixed text). Handler-side paths
  * and envs are recorded for assertion.
  */
 function testResolver(content = 'needle here\nplain line\nneedle again') {
@@ -81,7 +81,7 @@ function testResolver(content = 'needle here\nplain line\nneedle again') {
   }
   const resolver = new UrlResolver()
   resolver.register('skill', pathBacked)
-  resolver.register('agent', contentBacked)
+  resolver.register('example', contentBacked)
   return { resolver, seenPaths, seenEnvs }
 }
 
@@ -129,7 +129,7 @@ describe('write tool delegation', () => {
 
   it('rejects other registered schemes with URL_WRITE_UNSUPPORTED', async () => {
     const write = createWriteTool({ nativeWrite: fakeNative().tool })
-    for (const scheme of ['skill', 'agent', 'dsh', 'http', 'https']) {
+    for (const scheme of ['skill', 'dsh', 'http', 'https']) {
       expect(
         await rejectionCode(write.execute({ file_path: `${scheme}://x`, content: 'x' }, fakeExec())),
       ).toBe('URL_WRITE_UNSUPPORTED')
@@ -138,6 +138,8 @@ describe('write tool delegation', () => {
 
   it('rejects unregistered schemes with the generic URL_UNREGISTERED_SCHEME error', async () => {
     const write = createWriteTool({ nativeWrite: fakeNative().tool })
+    expect(await rejectionCode(write.execute({ file_path: 'agent://old', content: 'x' }, fakeExec())))
+      .toBe('URL_UNREGISTERED_SCHEME')
     try {
       await write.execute({ file_path: 'nosuch://thing', content: 'x' }, fakeExec())
       throw new Error('expected the write to reject')
@@ -208,7 +210,7 @@ describe('grep tool delegation', () => {
     })
     const grep = createGrepTool({ resolver, nativeGrep })
 
-    const result = await grep.execute({ pattern: 'needle', path: 'agent://abc' }, fakeExec())
+    const result = await grep.execute({ pattern: 'needle', path: 'example://abc' }, fakeExec())
 
     expect(result).toBe(content) // the native call really searched the materialized text
     expect(calls[0]!.args).toMatchObject({ pattern: 'needle' })
@@ -227,7 +229,7 @@ describe('grep tool delegation', () => {
     })
     const grep = createGrepTool({ resolver, nativeGrep })
 
-    await expect(grep.execute({ pattern: 'x', path: 'agent://abc' }, fakeExec())).rejects.toThrowError(
+    await expect(grep.execute({ pattern: 'x', path: 'example://abc' }, fakeExec())).rejects.toThrowError(
       /ripgrep exploded/,
     )
     await expect(readdir(seenDir!)).rejects.toThrowError(/ENOENT/)
@@ -299,9 +301,9 @@ describe('glob tool delegation', () => {
     const { tool: nativeGlob, calls } = fakeNative()
     const glob = createGlobTool({ resolver, nativeGlob })
 
-    const result = await glob.execute({ pattern: 'agent://abc' }, fakeExec())
+    const result = await glob.execute({ pattern: 'example://abc' }, fakeExec())
 
-    expect(result).toEqual({ root: 'agent://abc', paths: ['entry-a', 'entry-b', 'entry-c'] })
+    expect(result).toEqual({ root: 'example://abc', paths: ['entry-a', 'entry-b', 'entry-c'] })
     expect(calls.length).toBe(0)
   })
 
@@ -316,7 +318,7 @@ describe('glob tool delegation', () => {
     })
     const glob = createGlobTool({ resolver, nativeGlob })
 
-    const result = await glob.execute({ pattern: '*.txt', path: 'agent://abc' }, fakeExec())
+    const result = await glob.execute({ pattern: '*.txt', path: 'example://abc' }, fakeExec())
 
     expect((result as { paths: string[] }).paths).toEqual(['content.txt'])
     expect((calls[0]!.args as NativeArgs).pattern).toBe('*.txt')
@@ -331,10 +333,13 @@ describe('captureNativeTools', () => {
     const lookups: Array<{ name: string; scope: unknown }> = []
     const ctx = {
       tools: {
-        schemas: () => Object.keys(defs).map(name => ({ name })),
-        get(name: string, scope?: unknown) {
-          lookups.push({ name, scope })
-          return defs[name]
+        getAll(scope?: unknown) {
+          lookups.push({ name: 'getAll', scope })
+          return Object.entries(defs).flatMap(([name, def]) => {
+            if (def === undefined) return []
+            Object.assign(def, { name })
+            return [def]
+          })
         },
       },
     } as unknown as Context
@@ -354,7 +359,7 @@ describe('captureNativeTools', () => {
     expect(set.glob).toBeUndefined() // host did not deploy native glob
     // The full-snapshot capture resolves every VISIBLE name once (write and
     // grep here; glob was never deployed so it is not enumerated).
-    expect(lookups.length).toBe(2)
+    expect(lookups.length).toBe(1)
     for (const { scope } of lookups) expect(scope).toBe(agent)
   })
 

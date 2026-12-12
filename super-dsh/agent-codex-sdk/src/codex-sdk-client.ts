@@ -113,7 +113,7 @@ class DeferredCodex implements CodexLike {
   }
 
   resumeThread(id: string, options?: CodexThreadOptions): CodexThreadLike {
-    return new DeferredThread(() => this.#realCodex().then((real) => real.resumeThread(id, options)));
+    return new DeferredThread(() => this.#realCodex().then((real) => real.resumeThread(id, options)), id);
   }
 
   #realCodex(): Promise<CodexLike> {
@@ -132,15 +132,17 @@ class DeferredCodex implements CodexLike {
 /** The thread half of {@link DeferredCodex}: materializes on first `runStreamed`. */
 class DeferredThread implements CodexThreadLike {
   readonly #build: () => Promise<CodexThreadLike>;
+  readonly #resumeId: string | null;
   #target: CodexThreadLike | null = null;
   #materialize: Promise<CodexThreadLike> | null = null;
 
-  constructor(build: () => Promise<CodexThreadLike>) {
+  constructor(build: () => Promise<CodexThreadLike>, resumeId: string | null = null) {
     this.#build = build;
+    this.#resumeId = resumeId;
   }
 
   get id(): string | null {
-    return this.#target?.id ?? null;
+    return this.#target?.id ?? this.#resumeId;
   }
 
   async runStreamed(input: string, turnOptions?: CodexTurnOptions): Promise<CodexStreamedTurnLike> {
@@ -169,16 +171,17 @@ class DeferredThread implements CodexThreadLike {
  * the client is the prod-home trap the adapter rules forbid (the provider owns
  * the resolution and passes it in).
  */
-const defaultCodexFactory: CodexFactory = (options, worldHome) => {
+const defaultCodexFactory: CodexFactory = (options, worldHome, launch) => {
   if (worldHome === "") {
     throw new Error("codex-sdk: the client needs the world home to fetch its SDK runtime into (the provider passes dshHomePath)");
   }
   return new DeferredCodex(async () => {
     const sdk = await loadCodexSdk(worldHome);
+    const prepared = await launch.prepare?.();
     // `options` already carries the provider's config overrides (when it has
     // any) and the env the caller composed — the SDK is constructed exactly as
     // the pinning launch asked, on first materialization.
-    return new sdk.Codex(options) as unknown as CodexLike;
+    return new sdk.Codex(prepared === undefined ? options : { ...options, config: prepared.config }) as unknown as CodexLike;
   });
 };
 
@@ -229,7 +232,7 @@ function acquire(key: string, worldHome: string, launch: CodexSdkLaunch): CodexL
   let entry = sharedCodex.get(key);
   if (entry === undefined) {
     entry = {
-      codex: codexFactory({ env: { ...process.env } as Record<string, string>, ...(Object.keys(launch.config).length === 0 ? {} : { config: launch.config }) }, worldHome, launch),
+      codex: codexFactory({ env: { ...process.env, ...launch.env } as Record<string, string>, ...(Object.keys(launch.config).length === 0 ? {} : { config: launch.config }) }, worldHome, launch),
       refs: 0,
     };
     sharedCodex.set(key, entry);

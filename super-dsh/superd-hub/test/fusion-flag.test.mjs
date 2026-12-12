@@ -67,7 +67,7 @@ test('world mounts carry no fusion row and no flag global (real hyperlinks stay)
 /** The composite rows whose activation spawns a world or needs a scene. */
 const DISABLED_ROWS = [
   'agent-omp', 'agent-codex', 'agent-pi', 'agent-hermes', 'agent-agy',
-  'superd-join-claude', 'directory-picker-browse', 'directory-picker-browse-surface',
+  'superd-join-claude',
   // This injection fixture supplies no native tools/settings or startup service.
   'dashr-repl', 'dashr-url-schemes', 'dashr-welcome-notice', 'dashr-webserver',
   'dashr-hmr', 'dashr-bundle-delivery',

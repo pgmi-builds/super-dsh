@@ -1,7 +1,7 @@
 /**
  * URL scheme parsing + unified selector application for `dsh-url-schemes`.
  *
- * All six schemes (`skill://`, `agent://`, `dsh://`, `ctx://`, `dvc://`, `http(s)://`)
+ * All five schemes (`skill://`, `dsh://`, `ctx://`, `dvc://`, `http(s)://`)
  * share one URL grammar and one selector syntax (aligned with OMP):
  *
  *     scheme "://" path [ selector ]

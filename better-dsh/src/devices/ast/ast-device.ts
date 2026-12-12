@@ -14,8 +14,9 @@
  *
  * The backend is the in-package WASM engine: this adapter walks each target
  * (`walker.ts`), infers the language (`engine/language-map.ts`), and runs
- * `findInSource`/`editSource` per file, re-owning every reported path to a
- * cwd-relative POSIX display path. A language whose grammar failed to load is
+ * `findInSource`/`editSource` per file. Edit paths inside cwd are relative
+ * POSIX paths; outside paths are absolute. Grep retains cwd-relative paths.
+ * A language whose grammar failed to load is
  * skipped and recorded into `parseErrors`; an engine-level failure surfaces as
  * the dvc layer's `DVC_DEVICE_ERROR`. Failure modes the native predecessor
  * swallowed silently are surfaced as optional diagnostic fields (0.2.6 contract
@@ -68,6 +69,13 @@ function ctxCwd(ctx: unknown): string {
 /** The cwd-relative POSIX display path for an absolute walked file. */
 function rel(file: string, cwd: string): string {
   return path.relative(cwd, file).split(path.sep).join('/')
+}
+
+/** Keep external edit results unambiguous, including paths on another drive. */
+export function astEditDisplayPath(file: string, cwd: string, paths: path.PlatformPath = path): string {
+  const relative = paths.relative(cwd, file)
+  if (paths.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${paths.sep}`)) return file
+  return relative.split(paths.sep).join('/')
 }
 
 /** A validated args object for a device call. */
@@ -194,7 +202,7 @@ async function executeAstEdit(args: unknown, ctx?: unknown): Promise<AstReplaceR
       const lang = languageForPath(file)
       if (lang === undefined) continue
       if (!isLanguageAvailable(lang)) {
-        parseErrors.push(`${rel(file, cwd)}: language unavailable`)
+        parseErrors.push(`${astEditDisplayPath(file, cwd)}: language unavailable`)
         continue
       }
       let source: string
@@ -210,10 +218,10 @@ async function executeAstEdit(args: unknown, ctx?: unknown): Promise<AstReplaceR
       }
       overlapping += result.overlapping
       if (result.parseErrorCount > 0) {
-        parseErrors.push(`${rel(file, cwd)}: ${result.parseErrorCount} parse error(s)`)
+        parseErrors.push(`${astEditDisplayPath(file, cwd)}: ${result.parseErrorCount} parse error(s)`)
       }
       if (result.changes.length === 0) continue
-      const display = rel(file, cwd)
+      const display = astEditDisplayPath(file, cwd)
       changes.push(...result.changes.map((change) => ({ ...change, path: display })))
       fileCounts.set(display, (fileCounts.get(display) ?? 0) + result.totalReplacements)
       totalReplacements += result.totalReplacements

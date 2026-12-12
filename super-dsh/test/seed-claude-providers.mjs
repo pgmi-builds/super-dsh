@@ -1,7 +1,7 @@
 // seed-claude-providers.mjs — test rigging (spec §2.4): the two providers the
 // 4999 pack line's claude world home is expected to hold for acceptance runs.
 //
-//   node seed-claude-providers.mjs <worldHome>   (worldHome = <lineHome>/agents/claude)
+//   node seed-claude-providers.mjs <worldHome> <profileDir>
 //
 // Keys come from the ENVIRONMENT only — DEEPSEEK_API_KEY (apiKey) and
 // ZAI_PLAN_API_KEY (authToken); the launcher feeds them from the line home's
@@ -10,20 +10,25 @@
 // line unchanged (skip, never fail). worldHome always comes from argv — this
 // script never reads DSH_HOME and never has a default path.
 //
-// Idempotent: the store API is imported straight from the adapter's build
-// (`../agent-claude/dist/claude-providers.js`), so `upsertProvider` replaces
+// Idempotent: the store API is imported from the profile's installed pack,
+// so `upsertProvider` replaces
 // the entries in place (never duplicates) and `writeProviderStore` keeps the
 // rewrite atomic and 0600. Re-running with the same keys is a byte-identical
 // no-op on the document.
-import { readProviderStore, upsertProvider, writeProviderStore } from '../agent-claude/dist/claude-providers.js'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const TAG = 'seed-claude-providers'
 
 const worldHome = process.argv[2]
-if (worldHome === undefined || worldHome.trim() === '') {
-  console.error(`usage: node seed-claude-providers.mjs <worldHome>`)
+const profileDir = process.argv[3]
+if (!worldHome?.trim() || !profileDir?.trim()) {
+  console.error(`usage: node seed-claude-providers.mjs <worldHome> <profileDir>`)
   process.exit(1)
 }
+const { readProviderStore, upsertProvider, writeProviderStore } = await import(
+  pathToFileURL(resolve(profileDir, 'node_modules/super-dsh/agent-claude/dist/claude-providers.js')).href
+)
 
 // The acceptance seed list, in store order. `auth.value` is filled from `envKey`
 // — the placeholder is never written, because a seed without a key is skipped.

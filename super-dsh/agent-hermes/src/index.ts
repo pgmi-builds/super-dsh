@@ -30,19 +30,18 @@ import type {
   AgentHandle,
   AgentOptions,
   AgentSetup,
+  CreateAgentFromDataOptions,
   CreateAgentOptions,
   ResumeAgentOptions,
 } from "@deepseek-ai/dsh-agent";
 import type { LlmRuntime } from "@deepseek-ai/dsh-llm";
 import {
-  SessionLogOffset,
-  SessionPreparation,
-  interruptedTurnClosers,
   type Session,
   type SessionEvent,
   type SessionId,
 } from "@deepseek-ai/dsh-session";
-import type { SessionHandle, SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import { SessionPreparation } from "@deepseek-ai/dsh-session-store";
+import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
 import { bindForeignHub, type ForeignHubBinding } from "@pgmi-builds/superd-hub/foreign-hub";
 import { HermesGatewayClient, HERMES_SPAWN_GRACE_MS } from "./hermes-client.js";
 import { HermesAgent, type HermesAgentRuntimeInfo } from "./agent.js";
@@ -51,6 +50,32 @@ import { registerHermesPreset } from "./agent-preset-hermes.js";
 import { sessionRecord, upsertSession } from "./hermes-store.js";
 import { hermesProviderSlugs, readHermesModelCatalog, type HermesCatalog } from "./models.js";
 import { envApprovalMode, defaultPermissionPreset, presetFromEvents } from "./permission.js";
+
+type SessionData = Parameters<AgentFactory["createFromData"]>[1];
+
+function raceAbort<T>(operation: Promise<T>, signal: AbortSignal, abandoned?: (value: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const abort = () => { if (!settled) { settled = true; reject(signal.reason); } };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    operation.then((value) => {
+      signal.removeEventListener("abort", abort);
+      if (settled) { abandoned?.(value); return; }
+      settled = true;
+      resolve(value);
+    }, (error) => {
+      signal.removeEventListener("abort", abort);
+      if (!settled) { settled = true; reject(error); }
+    });
+  });
+}
+
+function setupSignal(ownerCtx: Context, signal: AbortSignal | undefined, id: SessionId) {
+  const owner = new AbortController();
+  const unfollow = ownerCtx.effect(() => () => owner.abort(new Error(`agent "${id}" setup aborted: owner disposed`)), `hermesProvider.setup(${id})`);
+  return { signal: signal === undefined ? owner.signal : AbortSignal.any([signal, owner.signal]), unfollow };
+}
 
 /** Realpath of a recorded cwd, accepted only when it names an existing directory. */
 function validatedCwd(cwd: string | undefined): string | undefined {
@@ -67,12 +92,6 @@ function validatedCwd(cwd: string | undefined): string | undefined {
 const trace = (...parts: unknown[]): void => {
   if (process.env.HERMES_TRACE === "1") process.stderr.write(`[hermes-provider ${Date.now() % 1_000_000}] ${parts.join(" ")}\n`);
 };
-
-/** An owned write handle plus the count of events already stored through it. */
-interface StoredSession {
-  readonly handle: SessionHandle;
-  storedCount: number;
-}
 
 /** Open a read handle, pull the complete stored log, close. */
 async function readStoredEvents(
@@ -96,7 +115,7 @@ export class HermesProvider extends Service implements AgentFactory {
    * config's real default. Without the inject the context cannot resolve the
    * service at apply time and the push in #registerDefaultModel never fires.
    */
-  static inject: string[] = ["agents", "sessions", "llm", "agentDefaultModel", "settings"];
+  static inject: string[] = ["agents", "sessions", "sessionData", "llm", "agentDefaultModel", "settings"];
 
   /** Plain holder — prevents Cordis re-tracing the factory's ctx through a caller shadow. */
   private readonly runtime: { ctx: Context };
@@ -197,19 +216,6 @@ export class HermesProvider extends Service implements AgentFactory {
       throw new Error(`cannot ${op} a Hermes session: session persistence is not configured`);
     }
     return persistence;
-  }
-
-  /** Take a fresh session's write ownership (nothing is appended here). */
-  private async createStoredSession(
-    persistence: SessionPersistence,
-    session: Session,
-    signal?: AbortSignal,
-  ): Promise<StoredSession> {
-    const handle = await persistence.create(session.header, {
-      inheritedEventCount: session.inheritedEventCount,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    return { handle, storedCount: 0 };
   }
 
   /**
@@ -366,7 +372,7 @@ export class HermesProvider extends Service implements AgentFactory {
       );
     }
 
-    const persistence = this.requirePersistence("create");
+    this.requirePersistence("create");
 
     // The preset is record-only (no launch flag — approval is runtime).
     const preset = envApprovalMode() ?? defaultPermissionPreset(loopCtx);
@@ -381,15 +387,15 @@ export class HermesProvider extends Service implements AgentFactory {
     // grace; disposal is the agent lifecycle's job, not a timer's).
     const client = HermesGatewayClient.spawn({ cwd: spawnCwd, lazy: true, hub: this.hubFor(id) }) // full-lazy ruling 2026-09-18: view/create-time spawns NOTHING;
 
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-      ...(meta === undefined ? {} : { meta }),
-      ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
-    }));
-    let stored: StoredSession | undefined;
+    const lifetime = setupSignal(ownerCtx, options.signal, id);
+    let data: SessionData | undefined;
+    let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      stored = await this.createStoredSession(persistence, preparation.session, options.signal);
+      lifetime.signal.throwIfAborted();
+      data = await raceAbort(loopCtx.sessionData.create(id, meta, { ...options, signal: lifetime.signal }), lifetime.signal,
+        (late) => { void late.close().catch(() => {}); });
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "create" }));
       upsertSession(this.home, String(id), {
         gatewaySessionId: null,
         cwd: spawnCwd,
@@ -397,8 +403,8 @@ export class HermesProvider extends Service implements AgentFactory {
         preset: preset ?? null,
       });
       this.followGatewaySessionId(id, client);
+      const agentOptions = await raceAbort(this.sessionAgentOptions(options.agentOptions), lifetime.signal);
       handedOff = true;
-      const agentOptions = await this.sessionAgentOptions(options.agentOptions);
       return await setupAndPublish(
         loopCtx,
         ownerCtx,
@@ -409,16 +415,18 @@ export class HermesProvider extends Service implements AgentFactory {
         client,
         "startup",
         { enterSession: true, preparation },
-        stored,
+        data,
         this.agentRuntime(client, spawnCwd),
+        lifetime.signal,
       );
     } catch (error) {
       trace(`create ${id} THREW: ${String(error)}`);
       client.close();
-      if (!handedOff) await stored?.handle.close().catch(() => { });
+      if (!handedOff) await data?.close().catch(() => { });
       throw error;
     } finally {
-      if (!handedOff) preparation[Symbol.dispose]();
+      if (!handedOff) preparation?.[Symbol.dispose]();
+      lifetime.unfollow();
     }
   }
 
@@ -473,27 +481,18 @@ export class HermesProvider extends Service implements AgentFactory {
     // via resumeSession(record.gatewayStoredSessionId) — the DURABLE key.
     const client = HermesGatewayClient.spawn({ cwd: spawnCwd, lazy: true, hub: this.hubFor(id) }) // full-lazy ruling 2026-09-18: view/create-time spawns NOTHING;
 
-    let handle: SessionHandle | undefined;
-    let stored: StoredSession | undefined;
+    const lifetime = setupSignal(ownerCtx, options.signal, id);
+    let data: SessionData | undefined;
     let preparation: SessionPreparation | undefined;
     let handedOff = false;
     try {
-      handle = await persistence.open(id, "write", options.signal === undefined ? {} : { signal: options.signal });
-      const cold = await handle.read(0, undefined, options.signal === undefined ? {} : { signal: options.signal });
-      const closers = interruptedTurnClosers(cold.events);
-      if (closers.length > 0) await handle.append(closers);
-      preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-        seed: [...cold.events, ...closers],
-        meta: structuredClone(handle.header),
-        inheritedEventCount: handle.inheritedEventCount,
-        eventState: cold.eventState,
-      }));
-      stored = { handle, storedCount: cold.events.length + closers.length };
-      trace(`resume id=${id} seeded ${cold.events.length} events (+${closers.length} closers)`);
-      handle = undefined; // ownership passes to setupAndPublish
+      lifetime.signal.throwIfAborted();
+      data = await raceAbort(loopCtx.sessionData.open(id, { mode: "write", signal: lifetime.signal }), lifetime.signal,
+        (late) => { void late.close().catch(() => {}); });
+      preparation = SessionPreparation.create(loopCtx.sessions.prepare(data, { mode: "restore" }));
       this.followGatewaySessionId(id, client);
+      const agentOptions = await raceAbort(this.sessionAgentOptions(options.agentOptions), lifetime.signal);
       handedOff = true;
-      const agentOptions = await this.sessionAgentOptions(options.agentOptions);
       return await setupAndPublish(
         loopCtx,
         ownerCtx,
@@ -504,17 +503,24 @@ export class HermesProvider extends Service implements AgentFactory {
         client,
         "resume",
         { enterSession: true, preparation },
-        stored,
+        data,
         this.agentRuntime(client, spawnCwd, record.gatewayStoredSessionId ?? undefined),
+        lifetime.signal,
       );
     } catch (error) {
       trace(`resume ${id} THREW: ${String(error)} | stack=${error instanceof Error ? error.stack?.slice(0, 400) : "n/a"}`);
       client.close();
-      if (!handedOff) await handle?.close().catch(() => { });
+      if (!handedOff) await data?.close().catch(() => { });
       throw error;
     } finally {
       if (!handedOff) preparation?.[Symbol.dispose]();
+      lifetime.unfollow();
     }
+  }
+
+  async createFromData(_ownerCtx: Context, data: SessionData, _options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    await data.close();
+    throw new Error("cannot create a Hermes session from supplied data: Hermes has no native session fork or import");
   }
 
   /**
@@ -548,17 +554,10 @@ export class HermesProvider extends Service implements AgentFactory {
   };
 }
 
-/** Durable flush of the session's pre-publication suffix. */
-async function appendUnstoredSuffix(stored: StoredSession, session: Session): Promise<void> {
-  const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
-  if (suffix.length > 0) await stored.handle.append(suffix);
-  stored.storedCount += suffix.length;
-}
-
 /**
  * Shared creation/resume transaction: build the agent over the prepared
- * session, run unpublished setup, flush the unstored suffix, and publish both
- * in order. Kept as a module-level function (not a private method) because
+ * session, flush and announce it, run setup, and publish the agent. Kept as a
+ * module-level function (not a private method) because
  * Cordis exposes the provider through a tracing proxy.
  */
 async function setupAndPublish(
@@ -571,8 +570,9 @@ async function setupAndPublish(
   client: HermesGatewayClient,
   source: "startup" | "resume",
   opts: { enterSession: boolean; preparation?: SessionPreparation },
-  stored: StoredSession,
+  data: SessionData,
   runtimeInfo: HermesAgentRuntimeInfo,
+  signal: AbortSignal,
 ): Promise<AgentHandle> {
   let detachSession: (() => void) | undefined;
   let detachAgent: (() => void) | undefined;
@@ -581,12 +581,21 @@ async function setupAndPublish(
   try {
     agent = new HermesAgent(loopCtx, id, agentOptions, session, client, () => idleExit?.(), runtimeInfo);
 
+    signal.throwIfAborted();
+    await data.flush();
+    signal.throwIfAborted();
+    if (opts.enterSession) {
+      detachSession = agent.ctx.sessions.enter(session);
+      agent.ctx.sessions.announce(session);
+    }
+    signal.throwIfAborted();
+
     // Pin THIS session to the hermes route. The route resolves through the
     // async catalog (the memoized promise), so this is awaited before the first
     // prompt — `selectForNextRequest` is the same per-session mechanism
     // `session/selectModel` uses.
     try {
-      const route = await runtimeInfo?.routeContext({ provider: agentOptions.provider, model: agentOptions.model });
+      const route = await raceAbort(runtimeInfo.routeContext({ provider: agentOptions.provider, model: agentOptions.model }), signal);
       if (route !== undefined) {
         const selection = { provider: route.provider, model: route.model };
         // 0.2.2: installModelSelection dropped its injected-ref parameter — the
@@ -597,23 +606,22 @@ async function setupAndPublish(
         trace(`session route pinned: ${route.provider}/${route.model}`);
       }
     } catch (error) {
+      signal.throwIfAborted();
       // Fail-soft: the boot-time default-model push remains the fallback.
       trace(`session route pin failed: ${String(error)}`);
     }
 
-    const commit = await setup?.(agent.ctx, agent);
+    signal.throwIfAborted();
+    const commit = setup === undefined ? undefined : await raceAbort(Promise.resolve(setup(agent.ctx, agent)), signal);
 
+    signal.throwIfAborted();
     commit?.commit();
-    await appendUnstoredSuffix(stored, session);
-
-    if (opts.enterSession) {
-      detachSession = agent.ctx.sessions.enter(session);
-      agent.ctx.sessions.announce(session);
-    }
+    signal.throwIfAborted();
     detachAgent = loopCtx.agents.enter(agent);
     // 0.1.6: announce(agent, source) is required, async, and emits agent/created
     // itself — the manual agent/session-start emission is gone upstream.
-    await loopCtx.agents.announce(agent, source);
+    await loopCtx.agents.announce(agent, source, signal);
+    signal.throwIfAborted();
 
     let disposed = false;
     let unfollowOwner: (() => void) | undefined;
@@ -625,7 +633,7 @@ async function setupAndPublish(
       await agent?.dispose();
       detachAgent?.();
       detachSession?.();
-      await stored.handle.close();
+      await data.close();
     };
     idleExit = () => {
       void dispose().catch((error) => {
@@ -644,8 +652,9 @@ async function setupAndPublish(
     trace(`setupAndPublish ${id} FAILED: ${String(error)}`);
     detachAgent?.();
     detachSession?.();
-    void agent?.dispose().catch(() => { });
+    await agent?.dispose().catch(() => { });
     client.close();
+    await data.close().catch(() => { });
     throw error;
   } finally {
     opts.preparation?.[Symbol.dispose]();

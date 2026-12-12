@@ -2,8 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { applySelector, parseUrl, UrlSchemesError } from '../src/url-schemes/selector.ts'
 import { UrlResolver } from '../src/url-schemes/resolver.ts'
 import type { ResolverEnv, SchemeHandler } from '../src/url-schemes/resolver.ts'
-import { SESSION_FORMAT_VERSION, Session, SessionId, SessionSeq, type SessionHeader } from '@deepseek-ai/dsh-session'
-import { createAgentHandler } from '../src/url-schemes/handlers/agent.ts'
 import { createDvcHandler, dispatchDvcWrite } from '../src/url-schemes/handlers/dvc.ts'
 
 describe('parseUrl', () => {
@@ -195,14 +193,15 @@ describe('UrlResolver', () => {
   it('applies a :path selector over the handler result', async () => {
     const handler: SchemeHandler = { resolve: async () => '{"a":{"b":7}}' }
     const resolver = new UrlResolver()
-    resolver.register('agent', handler)
-    await expect(resolver.resolve(env, 'agent://id:path/a.b')).resolves.toBe('7')
+    resolver.register('dsh', handler)
+    await expect(resolver.resolve(env, 'dsh://id:path/a.b')).resolves.toBe('7')
   })
 
   it('throws a structured error for an unregistered scheme', async () => {
     const resolver = new UrlResolver()
     await expect(resolver.resolve(env, 'https://example.com')).rejects.toThrowError(UrlSchemesError)
     await expect(resolver.resolve(env, 'skill://foo')).rejects.toThrowError(/no handler registered/)
+    await expect(resolver.resolve(env, 'agent://abc')).rejects.toMatchObject({ code: 'URL_UNREGISTERED_SCHEME' })
   })
 
   it('exposes the URL_UNREGISTERED_SCHEME code', async () => {
@@ -268,88 +267,5 @@ describe('dvc:// handler', () => {
       expect(coded.code).toBe('DVC_NO_DEVICE')
       expect(coded.message).toContain('dvc://')
     }
-  })
-})
-
-describe('agent:// roster', () => {
-  const callerId = SessionId('sess-main')
-  const childId = SessionId('sess-child')
-  const mainTime = 1_700_000_005_000
-  const childTime = 1_700_000_009_000
-
-  /** A real `Session` whose seed ends in `session/end-seed`, so no constructor marker (stamped `Date.now()`) appends and the last-activity time stays deterministic. */
-  function seededSession(
-    id: SessionId,
-    createdAt: number,
-    lastTime: number,
-    header: Partial<Pick<SessionHeader, 'origin' | 'parentSession'>> = {},
-  ): Session {
-    const headerFull: SessionHeader = {
-      version: SESSION_FORMAT_VERSION,
-      id,
-      createdAt,
-      isSeeded: false,
-      ...header.origin === undefined ? {} : { origin: header.origin },
-      ...header.parentSession === undefined ? {} : { parentSession: header.parentSession },
-    }
-    return Session.create(id, [
-      { type: 'turn/start', seq: SessionSeq(0), time: createdAt, data: { turn: 0 } },
-      { type: 'session/end-seed', seq: SessionSeq(1), time: lastTime, data: {} },
-    ], headerFull)
-  }
-
-  /** Handler with one live continuable child (`doer-1`) under the caller. */
-  function rosterHandler(agents?: { get(id: SessionId): { readonly status: 'idle' | 'running' } | undefined }) {
-    const main = seededSession(callerId, 1_700_000_000_000, mainTime)
-    const child = seededSession(childId, 1_700_000_002_000, childTime, {
-      origin: 'subagent',
-      parentSession: callerId,
-    })
-    return createAgentHandler({
-      sessions: { get: (id: SessionId) => [main, child].find((session) => session.id === id) },
-      subagents: {
-        listDescendants: async () => [{
-          kind: 'child',
-          id: childId,
-          activity: 'running',
-          mode: 'continuable',
-          label: 'doer-1',
-          hasChildren: false,
-          parentId: callerId,
-          depth: 1,
-        }],
-      },
-      sessionPersistence: {
-        stat: async () => undefined,
-        open: async () => { throw new Error('unexpected open on an unmaterialized session') },
-      },
-      ...agents === undefined ? {} : { agents },
-    })
-  }
-
-  it('renders the family columns: id(label)/status/parent/last activity', async () => {
-    const handler = rosterHandler({ get: (id) => id === childId ? { status: 'running' } : undefined })
-    const roster = await handler.resolve({ agent: { id: callerId } }, '')
-    expect(roster).toEqual([
-      'id\tstatus\tparent\tlast activity',
-      `doer-1\trunning\tsess-main\t${new Date(childTime).toISOString()}`,
-    ].join('\n'))
-  })
-
-  it('renders an empty roster for a caller with no descendants', async () => {
-    const handler = createAgentHandler({
-      sessions: { get: () => undefined },
-      subagents: { listDescendants: async () => [] },
-      sessionPersistence: {
-        stat: async () => undefined,
-        open: async () => { throw new Error('unexpected open on an unmaterialized session') },
-      },
-    })
-    await expect(handler.resolve({ agent: { id: callerId } }, '')).resolves.toBe('no agents')
-  })
-
-  it('requires the calling agent in the resolver env', async () => {
-    const handler = rosterHandler()
-    await expect(handler.resolve({}, '')).rejects.toThrowError(/requires the calling agent/)
   })
 })

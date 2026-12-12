@@ -99,6 +99,7 @@ export class CodexAppServerTransport {
   #stderr = "";
   #nextId = 1;
   #closed = false;
+  #writeError: Error | undefined;
   readonly #pending = new Map<number, { method: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }>();
 
   constructor(options: CodexAppServerTransportOptions = {}) {
@@ -144,6 +145,8 @@ export class CodexAppServerTransport {
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => this.#onStdout(chunk));
+    // Writable stream errors are emitted asynchronously, not thrown by write().
+    child.stdin?.on("error", (error: Error) => this.#onWriteError(error));
     child.stderr?.on("data", (chunk: string) => {
       this.#stderr = `${this.#stderr}${chunk}`.slice(-8_192);
       this.#options.onStderr?.(chunk);
@@ -174,6 +177,7 @@ export class CodexAppServerTransport {
     if (this.#closed || this.#child === undefined) {
       return Promise.reject(new Error("codex app-server transport is not running"));
     }
+    if (this.#writeError !== undefined) return Promise.reject(this.#writeError);
     const id = this.#nextId++;
     const timeoutMs = options.timeoutMs ?? this.#options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
@@ -236,12 +240,23 @@ export class CodexAppServerTransport {
 
   #write(message: Record<string, unknown>): void {
     const stdin = this.#child?.stdin ?? null;
-    if (stdin === null || stdin.destroyed || !stdin.writable) return;
+    if (this.#closed || this.#writeError !== undefined) return;
+    if (stdin === null || stdin.destroyed || !stdin.writable) {
+      this.#onWriteError(new Error("stdin is not writable"));
+      return;
+    }
     try {
       stdin.write(`${JSON.stringify(message)}\n`);
     } catch (error) {
-      this.#options.onStderr?.(`codex app-server write failed: ${String(error)}\n`);
+      this.#onWriteError(error instanceof Error ? error : new Error(String(error)));
     }
+  }
+
+  #onWriteError(error: Error): void {
+    if (this.#closed || this.#writeError !== undefined) return;
+    this.#writeError = new Error(`codex app-server write failed: ${error.message}`, { cause: error });
+    this.#failAll(this.#writeError);
+    this.#options.onStderr?.(`${this.#writeError.message}\n`);
   }
 
   /** Split stdout into lines; non-JSON lines are diagnostics, never protocol. */
