@@ -3,7 +3,6 @@ import { IconChevronDownOutlineRegular, Menu, type MenuEntry } from '@deepseek-a
 import { SuperdToastHost } from './toast.js'
 import { HubGlyph } from './glyph.js'
 import { currentMountPath, fetchRoster, NATIVE_LINK, rosterFromGlobal, type AgentLink } from './roster.js'
-import { measurePillBox, pillStyle, type PillBox } from './pill-geometry.js'
 import { fetchMachines } from './mesh-api.js'
 import { groupByMachine, machineLabelsFrom } from './mesh-groups.js'
 import { RuntimeMark } from './runtime-icons.js'
@@ -11,12 +10,11 @@ import { attemptSwitch, fusionPage, uiState } from './switch.js'
 import { activeAgentName, hubRowActive, seatClickDecision, switchAffordance } from '../switch-core.js'
 
 /**
- * The Hub sidebar row's icon share (`sidebar.panellist`, list id `hub`): the
- * mark plus — while the sidebar is wide — the agent selector placed before
- * the native pin action. The row's label stays the constant `Hub` (the registration
- * site passes it): the ACTIVE agent is read from the selector itself, whose
- * runtime mark sits beside its chevron. Clicking the row opens the Hub main
- * panel; only the selector and its menu are ours.
+ * The Hub panel contributes a glyph to `sidebar.panellist` and an agent
+ * selector to `sidebar.panellist.trailing` under the same `hub` id. The native
+ * sidebar owns the row, label and pin. The selector is in the row's flex flow,
+ * not absolutely positioned from the glyph or raised to a separate layer.
+ * Its click stops propagation so the row still opens Hub when clicked elsewhere.
  *
  * The selector (native seat geometry, ui-agent-preset's AgentPresetSeat):
  * `[runtime mark][chevron]` in one 28px-tall pill, the whole pill the hit
@@ -46,19 +44,11 @@ import { activeAgentName, hubRowActive, seatClickDecision, switchAffordance } fr
  * face failed before ever answering) the menu degrades to the flat roster.
  * Pure restyle — the click contract below is untouched.
  *
- * Geometry: the native panel row renders this component inside its 16px glyph
- * span, and the `Menu` wrapper span (upstream `.root`) is `position: relative`
- * in-flow inside the row — so the selector anchors to that wrapper with
- * `position: absolute`, at wrapper-relative offsets derived from the row
- * button's measured box, reserving the native pin's 28px hit area plus an 8px
- * gap (pill-geometry.ts; re-measured on mount, on wide/rail
- * flips, on window resize and on the row's own box changes). The offsets are
- * scroll-INVARIANT by construction — both boxes ride the same flow — so the
- * pill tracks the row through any sidebar scroll natively, zero JS per
- * scrolled frame. The `position: fixed` predecessor needed exactly that JS
- * and had none: on iOS Safari it stayed at its mount-time viewport spot
- * while the row scrolled away (2026-10-18 report). Nothing outside this
- * subtree is read or written.
+ * The upstream trailing slot is documented for non-interactive counts, but
+ * Cordis renders an interactive occupant and its click handler in practice.
+ * The upstream hover rule fades the trailing parent to show the pin; the Hub
+ * scopes an override to its own selector marker so that parent stays visible
+ * and the row retains its native pin reservation (selector-row-style.ts).
  *
  * @module superd-hub/client/HubPanelIcon
  */
@@ -71,6 +61,14 @@ interface HubPanelIconProps {
   readonly active: boolean
 }
 
+interface HubPanelSelectorProps {
+  readonly wide: boolean
+}
+
+/** The icon slot owns only the glyph; the sidebar owns its row and pin. */
+export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
+  return <><HubGlyph size={size} /><SuperdToastHost /></>
+}
 
 /** Runtime-mark edge inside the selector, and the chevron's own default edge. */
 const MARK_SIZE = 16
@@ -84,15 +82,10 @@ const SELECTOR_HEIGHT = 28
 const SELECTOR_PAD = 8
 const SELECTOR_GAP = 4
 
-export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
-  // The sidebar hands the glyph 16px wide / 18px rail; the rail row has no
-  // room for an affordance, so the selector and menu are wide-only.
-  const wide = size <= 16
-  const rootRef = React.useRef<HTMLSpanElement | null>(null)
+export function HubPanelSelector({ wide }: HubPanelSelectorProps): React.JSX.Element | null {
   const selectorRef = React.useRef<HTMLSpanElement | null>(null)
   const [open, setOpen] = React.useState(false)
   const [hover, setHover] = React.useState(false)
-  const [box, setBox] = React.useState<PillBox | null>(null)
   const [agents, setAgents] = React.useState<AgentLink[]>(() => rosterFromGlobal() ?? [NATIVE_LINK])
   // Machine key → display label for the menu's sections; undefined until the
   // machines face has answered once — the flat-menu degrade state.
@@ -101,8 +94,7 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
   const fusion = fusionPage()
   // The flag-off shape (T-E): the selector is a switch affordance; with no
   // foreign entry in the product it does not render on a flag-off page. The
-  // glyph still renders — everything that only serves the selector/menu (row
-  // measurement, the open-menu wiring and its roster fetch) early-outs.
+  // glyph still renders — the open-menu wiring and roster fetch early-out.
   const switchUi = switchAffordance(fusion)
   // The fusion selection: the page atom is the authority; the subscription
   // follows every switch (another surface's included) and every revert.
@@ -116,47 +108,6 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
     if (state === undefined) return
     return state.subscribe((label) => { setActiveKey(label) })
   }, [fusion])
-
-  const measure = React.useCallback((): void => {
-    const row = rootRef.current?.closest('button') ?? null
-    // The pill's positioned ancestor: the Menu wrapper span (upstream `.root`
-    // is `position: relative`, in-flow inside the row). Present whenever this
-    // effect can run — the Menu mounts with the glyph, before measurement.
-    const wrap = selectorRef.current?.parentElement ?? null
-    if (row === null || wrap === null) {
-      setBox(null)
-      return
-    }
-    const rowRect = row.getBoundingClientRect()
-    const wrapRect = wrap.getBoundingClientRect()
-    // Identity-preserving: the observers below fire far more often than the
-    // row actually moves, and a fresh object would re-render on each one.
-    const next = measurePillBox({
-      row: { top: rowRect.top, bottom: rowRect.bottom, right: rowRect.right },
-      wrap: { left: wrapRect.left, top: wrapRect.top },
-    })
-    setBox((prev) => prev !== null && prev.dx === next.dx && prev.cy === next.cy ? prev : next)
-  }, [])
-
-  // Measurement only anchors the selector and the portaled menu — both
-  // flag-off absent, so a flag-off page skips the work entirely (the glyph
-  // needs no box). The row's own box is observed as well as the window: the
-  // column's width can change without a window resize.
-  React.useLayoutEffect(() => {
-    if (!wide || !switchUi.available) return
-    measure()
-    const row = rootRef.current?.closest('button') ?? null
-    let observer: ResizeObserver | undefined
-    if (row !== null && typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => { measure() })
-      observer.observe(row)
-    }
-    window.addEventListener('resize', measure)
-    return () => {
-      observer?.disconnect()
-      window.removeEventListener('resize', measure)
-    }
-  }, [wide, switchUi.available, measure])
 
   React.useEffect(() => {
     // Unreachable while flag-off (the selector that flips `open` never
@@ -193,7 +144,7 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
   })
   const toggle = (event: React.MouseEvent | React.KeyboardEvent): void => {
     event.stopPropagation()
-    if (event.type !== 'keydown') event.preventDefault()
+    event.preventDefault()
     setOpen((value) => !value)
   }
 
@@ -232,18 +183,8 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
   const activeLabel = activeAgentName(activeKey, agents)
   const selectorWidth = SELECTOR_PAD * 2 + CHEVRON_SIZE + (activeKey === undefined ? 0 : MARK_SIZE + SELECTOR_GAP)
 
+  if (!wide || !switchUi.available) return null
   return (
-    <span
-      ref={rootRef}
-      style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
-    >
-      {/* Exactly the size the sidebar asks for (16 wide / 18 rail) — the same
-          treatment as the native Plugins row. */}
-      <HubGlyph size={size} />
-      {/* C1: the always-mounted owner of the official Toast primitive —
-          the banner portals to body top-center from here. */}
-      <SuperdToastHost />
-      {wide && switchUi.available && (
         <Menu
           open={open}
           onClose={() => { setOpen(false) }}
@@ -253,27 +194,21 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
           dense
           portal
           align="end"
-          // The pill is absolutely placed out of the wrapper's flow, so the
-          // Menu's own wrapper span measures 0x0: anchor the portaled card to
-          // the pill element itself (0.2.2-rc.3 Menu API: anchorRef replaces
-          // the removed getAnchorRect).
+          // The native trailing slot lays out the pill beside the Hub label.
+          // Anchor the portaled menu to the pill, not its wrapper.
           anchorRef={selectorRef}
           anchor={(
             <span
               ref={selectorRef}
               role="button"
               tabIndex={0}
+              data-superd-hub-selector=""
               aria-label="Agent selector"
               aria-haspopup="menu"
               aria-expanded={open}
               // The native seat's own hint channel: `title`, not a Tooltip.
               title={activeLabel === undefined ? 'Agent selector' : `Agent selector: ${activeLabel}`}
               style={{
-                // Wrapper-relative absolute placement (pill-geometry.ts):
-                // scroll-invariant by construction. `box` is null only between
-                // mount and the pre-paint first measure — hidden, never flashed.
-                ...pillStyle(box ?? { dx: 0, cy: 0 }, selectorWidth),
-                visibility: box === null ? 'hidden' : 'visible',
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -286,7 +221,6 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
                 background: hover || open ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
                 color: 'var(--dsw-alias-label-caption)',
                 cursor: 'pointer',
-                zIndex: 50,
               }}
               onMouseEnter={() => { setHover(true) }}
               onMouseLeave={() => { setHover(false) }}
@@ -312,7 +246,5 @@ export function HubPanelIcon({ size }: HubPanelIconProps): React.JSX.Element {
             </span>
           )}
         />
-      )}
-    </span>
   )
 }

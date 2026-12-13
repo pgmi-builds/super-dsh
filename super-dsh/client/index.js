@@ -2802,7 +2802,7 @@ function ProvidersPanel({ agent, namespace }) {
 	};
 	const submit = () => {
 		const ids = parseModelIds(draft.modelIds);
-		const window$1 = draft.contextWindow.trim() === "" ? void 0 : Number(draft.contextWindow);
+		const window = draft.contextWindow.trim() === "" ? void 0 : Number(draft.contextWindow);
 		const provider = {
 			id: draft.id.trim(),
 			label: draft.label.trim(),
@@ -2817,7 +2817,7 @@ function ProvidersPanel({ agent, namespace }) {
 			},
 			models: ids.map((id) => ({
 				id,
-				...window$1 !== void 0 && Number.isSafeInteger(window$1) && window$1 > 0 ? { contextWindow: window$1 } : {}
+				...window !== void 0 && Number.isSafeInteger(window) && window > 0 ? { contextWindow: window } : {}
 			}))
 		};
 		run("save", () => saveProvider(agent.key, namespace, provider));
@@ -3816,43 +3816,11 @@ function HubPage() {
 }
 
 //#endregion
-//#region src/client/pill-geometry.ts
-/**
-* Derive the scroll-invariant offsets from one same-frame measurement.
-* Measuring the DELTAS (not absolute coordinates) is the whole point: they
-* survive any scroll of any ancestor, so nothing needs to re-run while the
-* sidebar scrolls.
-*/
-function measurePillBox(input) {
-	return {
-		dx: input.row.right - input.wrap.left,
-		cy: (input.row.top + input.row.bottom) / 2 - input.wrap.top
-	};
-}
-/**
-* Reserve the native `.panelUnpin` hit area (28px at right: 0), plus an 8px
-* gap. The pin appears on hover/focus, and stays visible on touch devices;
-* the interactive selector must remain clear of it in every state.
-*/
-const PILL_ROW_INSET = 36;
-/**
-* The pill's placement, wrapper-relative: its right edge sits `inset` px
-* inside the row's right edge, vertically centered on the row
-* (`translateY(-50%)`). `selectorWidth` is the render-time pill width (the
-* mark is present only while an agent is active), so it stays a render
-* concern; the measured box is not.
-*/
-function pillStyle(box, selectorWidth, inset = PILL_ROW_INSET) {
-	return {
-		position: "absolute",
-		left: box.dx - inset - selectorWidth,
-		top: box.cy,
-		transform: "translateY(-50%)"
-	};
-}
-
-//#endregion
 //#region src/client/HubPanelIcon.tsx
+/** The icon slot owns only the glyph; the sidebar owns its row and pin. */
+function HubPanelIcon({ size }) {
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(HubGlyph, { size }), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(SuperdToastHost, {})] });
+}
 /** Runtime-mark edge inside the selector, and the chevron's own default edge. */
 const MARK_SIZE = 16;
 const CHEVRON_SIZE = 14;
@@ -3864,13 +3832,10 @@ const CHEVRON_SIZE = 14;
 const SELECTOR_HEIGHT = 28;
 const SELECTOR_PAD = 8;
 const SELECTOR_GAP = 4;
-function HubPanelIcon({ size }) {
-	const wide = size <= 16;
-	const rootRef = react.useRef(null);
+function HubPanelSelector({ wide }) {
 	const selectorRef = react.useRef(null);
 	const [open, setOpen] = react.useState(false);
 	const [hover, setHover] = react.useState(false);
-	const [box, setBox] = react.useState(null);
 	const [agents, setAgents] = react.useState(() => rosterFromGlobal() ?? [NATIVE_LINK]);
 	const [machineLabels, setMachineLabels] = react.useState(void 0);
 	const fusion = fusionPage();
@@ -3884,49 +3849,6 @@ function HubPanelIcon({ size }) {
 			setActiveKey(label);
 		});
 	}, [fusion]);
-	const measure = react.useCallback(() => {
-		const row = rootRef.current?.closest("button") ?? null;
-		const wrap = selectorRef.current?.parentElement ?? null;
-		if (row === null || wrap === null) {
-			setBox(null);
-			return;
-		}
-		const rowRect = row.getBoundingClientRect();
-		const wrapRect = wrap.getBoundingClientRect();
-		const next = measurePillBox({
-			row: {
-				top: rowRect.top,
-				bottom: rowRect.bottom,
-				right: rowRect.right
-			},
-			wrap: {
-				left: wrapRect.left,
-				top: wrapRect.top
-			}
-		});
-		setBox((prev) => prev !== null && prev.dx === next.dx && prev.cy === next.cy ? prev : next);
-	}, []);
-	react.useLayoutEffect(() => {
-		if (!wide || !switchUi.available) return;
-		measure();
-		const row = rootRef.current?.closest("button") ?? null;
-		let observer;
-		if (row !== null && typeof ResizeObserver !== "undefined") {
-			observer = new ResizeObserver(() => {
-				measure();
-			});
-			observer.observe(row);
-		}
-		window.addEventListener("resize", measure);
-		return () => {
-			observer?.disconnect();
-			window.removeEventListener("resize", measure);
-		};
-	}, [
-		wide,
-		switchUi.available,
-		measure
-	]);
 	react.useEffect(() => {
 		if (!open || !switchUi.available) return;
 		let cancelled = false;
@@ -3953,7 +3875,7 @@ function HubPanelIcon({ size }) {
 	});
 	const toggle = (event) => {
 		event.stopPropagation();
-		if (event.type !== "keydown") event.preventDefault();
+		event.preventDefault();
 		setOpen((value) => !value);
 	};
 	const items = [];
@@ -4003,76 +3925,82 @@ function HubPanelIcon({ size }) {
 	};
 	const activeLabel = activeAgentName(activeKey, agents);
 	const selectorWidth = SELECTOR_PAD * 2 + CHEVRON_SIZE + (activeKey === void 0 ? 0 : MARK_SIZE + SELECTOR_GAP);
-	return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
-		ref: rootRef,
-		style: {
-			display: "inline-flex",
-			alignItems: "center",
-			justifyContent: "center"
+	if (!wide || !switchUi.available) return null;
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(__deepseek_ai_dsh_client_ui_primitives.Menu, {
+		open,
+		onClose: () => {
+			setOpen(false);
 		},
-		children: [
-			/* @__PURE__ */ (0, react_jsx_runtime.jsx)(HubGlyph, { size }),
-			/* @__PURE__ */ (0, react_jsx_runtime.jsx)(SuperdToastHost, {}),
-			wide && switchUi.available && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(__deepseek_ai_dsh_client_ui_primitives.Menu, {
-				open,
-				onClose: () => {
-					setOpen(false);
-				},
-				items,
-				selectedIds: activeKey === void 0 ? [] : [activeKey],
-				onSelect: select,
-				dense: true,
-				portal: true,
-				align: "end",
-				anchorRef: selectorRef,
-				anchor: /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
-					ref: selectorRef,
-					role: "button",
-					tabIndex: 0,
-					"aria-label": "Agent selector",
-					"aria-haspopup": "menu",
-					"aria-expanded": open,
-					title: activeLabel === void 0 ? "Agent selector" : `Agent selector: ${activeLabel}`,
-					style: {
-						...pillStyle(box ?? {
-							dx: 0,
-							cy: 0
-						}, selectorWidth),
-						visibility: box === null ? "hidden" : "visible",
-						display: "inline-flex",
-						alignItems: "center",
-						justifyContent: "center",
-						gap: SELECTOR_GAP,
-						boxSizing: "border-box",
-						width: selectorWidth,
-						height: SELECTOR_HEIGHT,
-						padding: `0 ${SELECTOR_PAD}px`,
-						borderRadius: 16,
-						background: hover || open ? "var(--dsw-alias-interactive-bg-hover)" : "transparent",
-						color: "var(--dsw-alias-label-caption)",
-						cursor: "pointer",
-						zIndex: 50
-					},
-					onMouseEnter: () => {
-						setHover(true);
-					},
-					onMouseLeave: () => {
-						setHover(false);
-					},
-					onClick: toggle,
-					onKeyDown: (event) => {
-						if (event.key === "Enter" || event.key === " ") toggle(event);
-					},
-					children: [activeKey !== void 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(RuntimeMark, {
-						runtimeId: agents.find((row) => row.key === activeKey)?.runtimeId,
-						agentKey: activeKey,
-						size: MARK_SIZE
-					}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(__deepseek_ai_dsh_client_ui_primitives.IconChevronDownOutlineRegular, { size: CHEVRON_SIZE })]
-				})
-			})
-		]
+		items,
+		selectedIds: activeKey === void 0 ? [] : [activeKey],
+		onSelect: select,
+		dense: true,
+		portal: true,
+		align: "end",
+		anchorRef: selectorRef,
+		anchor: /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
+			ref: selectorRef,
+			role: "button",
+			tabIndex: 0,
+			"data-superd-hub-selector": "",
+			"aria-label": "Agent selector",
+			"aria-haspopup": "menu",
+			"aria-expanded": open,
+			title: activeLabel === void 0 ? "Agent selector" : `Agent selector: ${activeLabel}`,
+			style: {
+				display: "inline-flex",
+				alignItems: "center",
+				justifyContent: "center",
+				gap: SELECTOR_GAP,
+				boxSizing: "border-box",
+				width: selectorWidth,
+				height: SELECTOR_HEIGHT,
+				padding: `0 ${SELECTOR_PAD}px`,
+				borderRadius: 16,
+				background: hover || open ? "var(--dsw-alias-interactive-bg-hover)" : "transparent",
+				color: "var(--dsw-alias-label-caption)",
+				cursor: "pointer"
+			},
+			onMouseEnter: () => {
+				setHover(true);
+			},
+			onMouseLeave: () => {
+				setHover(false);
+			},
+			onClick: toggle,
+			onKeyDown: (event) => {
+				if (event.key === "Enter" || event.key === " ") toggle(event);
+			},
+			children: [activeKey !== void 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(RuntimeMark, {
+				runtimeId: agents.find((row) => row.key === activeKey)?.runtimeId,
+				agentKey: activeKey,
+				size: MARK_SIZE
+			}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(__deepseek_ai_dsh_client_ui_primitives.IconChevronDownOutlineRegular, { size: CHEVRON_SIZE })]
+		})
 	});
 }
+
+//#endregion
+//#region src/client/selector-row-style.ts
+/**
+* The native panel row hides its whole trailing span on hover/focus to give
+* the pin its place. Our interactive selector lives in that span, so keep it
+* visible and preserve the pin's 38px reservation for this one row only.
+* A child's opacity cannot undo opacity: 0 on its ancestor.
+*/
+const HUB_SELECTOR_ROW_CSS = `
+button:has([data-superd-hub-selector]) {
+  padding-right: 38px !important;
+}
+button:has([data-superd-hub-selector]) > span:last-child {
+  opacity: 1 !important;
+  min-width: 0 !important;
+}
+[data-superd-hub-selector]:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+`;
 
 //#endregion
 //#region src/client/index.ts
@@ -4106,6 +4034,18 @@ function apply(ctx) {
 			order: 1,
 			label: "Hub"
 		}, HubPanelIcon)), "superd-hub: hub sidebar row");
+		scope.effect(() => scope.slots.inject("sidebar.panellist.trailing", () => scope.slots.register({
+			name: "sidebar.panellist.trailing",
+			id: "hub"
+		}, HubPanelSelector)), "superd-hub: hub row agent selector");
+		scope.effect(() => {
+			const style = document.createElement("style");
+			style.textContent = HUB_SELECTOR_ROW_CSS;
+			document.head.append(style);
+			return () => {
+				style.remove();
+			};
+		}, "superd-hub: keep selector visible beside pin");
 	});
 	ctx.inject([
 		"connection",

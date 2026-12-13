@@ -1,6 +1,6 @@
 {
   "name": "better-dsh",
-  "version": "0.3.6",
+  "version": "0.3.7-a",
   "description": "Make your dsh ready for serious coding tasks. (Tools x Schemas)^REPL. `skill://`, `ctx://`, `dvc://`, `dsh://`, Python REPL, Context as Variables, cross compactions recallable, full context revive. `hash-edit`, `dvc://browser`.",
   "type": "module",
   "main": "lib/index.js",

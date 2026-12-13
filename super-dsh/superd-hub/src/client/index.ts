@@ -1,11 +1,11 @@
 /**
  * Client half entry: the app-level Super D surfaces.
  *
- * - `main` (key `hub`) + `sidebar.panellist` (id `hub`, below Plugins) — the
+ * - `main` (key `hub`) + `sidebar.panellist` and its `trailing` slot (id `hub`) — the
  *   Hub global panel: the sidebar row opens the hub home page (machines +
  *   agent adapters); the row's right-edge selector expands the agent menu. The
  *   row's label is the constant `Hub` registered here; the ACTIVE agent rides
- *   the selector's own runtime mark (HubPanelIcon), so no label push is needed
+ *   the selector's own runtime mark (HubPanelSelector), so no label push is needed
  *   and the entry never re-registers. The Hub
  *   UI is the SOLE agent-switch surface (T-B, user ruling: the sidebar-bottom
  *   RuntimeSeat is retired): both the HubPage rows and the selector menu
@@ -20,7 +20,8 @@
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { HubPage } from './HubPage.js'
-import { HubPanelIcon } from './HubPanelIcon.js'
+import { HubPanelIcon, HubPanelSelector } from './HubPanelIcon.js'
+import { HUB_SELECTOR_ROW_CSS } from './selector-row-style.js'
 import {
   bindSwitchAgent,
   fusionPage,
@@ -71,12 +72,22 @@ export function apply(ctx: ClientContext): void {
     scope.effect(() => scope.slots.inject('sidebar.panellist', () => scope.slots.register(
       // The row label is the constant `Hub` (native-workspace-look round 2):
       // the active agent moved ONTO the row's right-edge selector, which
-      // carries its runtime mark beside the chevron (HubPanelIcon). A label
+      // carries its runtime mark beside the chevron (HubPanelSelector). A label
       // that never changes needs no re-registration push, so the entry is
       // registered once — no `syncPanels` projection churn on agent switches.
       { name: 'sidebar.panellist', id: 'hub', order: 1, label: 'Hub' },
       HubPanelIcon,
     )), 'superd-hub: hub sidebar row')
+    scope.effect(() => scope.slots.inject('sidebar.panellist.trailing', () => scope.slots.register(
+      { name: 'sidebar.panellist.trailing', id: 'hub' },
+      HubPanelSelector,
+    )), 'superd-hub: hub row agent selector')
+    scope.effect(() => {
+      const style = document.createElement('style')
+      style.textContent = HUB_SELECTOR_ROW_CSS
+      document.head.append(style)
+      return () => { style.remove() }
+    }, 'superd-hub: keep selector visible beside pin')
   })
   // Native UI fusion Task 4 (+ T-A, T-F): bind the switchAgent orchestration
   // (structural faces; the stock client tree always has all four — upstream's
